@@ -27,6 +27,11 @@ public interface IRemoteDefinition
     RemoteMappingCanvasSpec MappingCanvas { get; }
     RemoteCommonPhraseLayout CommonPhraseLayout { get; }
 
+    /// <summary>
+    /// Native Windows behavior, activation condition and handling strategy per physical button.
+    /// </summary>
+    IReadOnlyDictionary<RemoteButton, NativeKeyPolicy> NativeKeys { get; }
+
     string GetDisplayName();
     RemoteUsageGuide GetUsageGuide();
     string GetMappingDeviceNote();
@@ -69,9 +74,13 @@ public abstract class RemoteDefinitionBase : IRemoteDefinition
     protected abstract string UsageGuideTitleKey { get; }
     protected abstract IReadOnlyList<string> UsageGuideStepKeys { get; }
 
+    private static readonly IReadOnlyDictionary<RemoteButton, NativeKeyPolicy> EmptyNativeKeys =
+        new Dictionary<RemoteButton, NativeKeyPolicy>();
+
     public abstract RemoteCapabilities Capabilities { get; }
     public abstract RemoteMappingCanvasSpec MappingCanvas { get; }
     public abstract RemoteCommonPhraseLayout CommonPhraseLayout { get; }
+    public virtual IReadOnlyDictionary<RemoteButton, NativeKeyPolicy> NativeKeys => EmptyNativeKeys;
 
     public abstract string GetDisplayName();
 

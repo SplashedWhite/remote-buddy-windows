@@ -24,7 +24,6 @@ public sealed class T1RemoteDefinition : RemoteDefinitionBase
         DropsMultiKeyReleaseFrames: false,
         UsesPreparsedConsumerHid: false,
         UsesGoogleEtwCapture: false,
-        UsesLowNibbleFirstAdpcm: false,
         RequiresPnpVersionReadBeforeVoice: false,
         SupportsAtvvMicExtendKeepalive: true,
         SuppressesBrowserHomeKey: true);
@@ -62,9 +61,21 @@ public sealed class T1RemoteDefinition : RemoteDefinitionBase
     public override RemoteEtwStrategy EtwStrategy => RemoteEtwStrategy.T1Remote;
     protected override string UsageGuideTitleKey => "Devices_Guide_T1_Title";
     protected override IReadOnlyList<string> UsageGuideStepKeys => GuideSteps;
+    private static readonly Dictionary<RemoteButton, NativeKeyPolicy> NativePolicies =
+        new Dictionary<RemoteButton, NativeKeyPolicy>
+        {
+            [RemoteButton.Voice] = NativeKeyPolicy.OnPress(NativeKeyBehavior.BrowserSearch),
+            [RemoteButton.Home] = NativeKeyPolicy.OnPress(NativeKeyBehavior.BrowserHome),
+            [RemoteButton.Back] = NativeKeyPolicy.Mapped(NativeKeyBehavior.BrowserBack),
+            [RemoteButton.Mute] = NativeKeyPolicy.Mapped(NativeKeyBehavior.Mute),
+            [RemoteButton.VolumeUp] = NativeKeyPolicy.Mapped(NativeKeyBehavior.VolumeUp),
+            [RemoteButton.VolumeDown] = NativeKeyPolicy.Mapped(NativeKeyBehavior.VolumeDown),
+        };
+
     public override RemoteCapabilities Capabilities => SharedCapabilities;
     public override RemoteMappingCanvasSpec MappingCanvas => CanvasSpec;
     public override RemoteCommonPhraseLayout CommonPhraseLayout => SharedLayout;
+    public override IReadOnlyDictionary<RemoteButton, NativeKeyPolicy> NativeKeys => NativePolicies;
 
     public override string GetDisplayName() => AppLocalization.Get("Device_Model_T1");
 

@@ -10,6 +10,112 @@ namespace RemoteBuddy.Tests;
 
 public class RemoteVoiceKeyGuardTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Clear_InvalidatesQueuedReplayWithoutAnotherHookEvent(bool offThread)
+    {
+        const int mute = 0xAD;
+        var timers = new List<Action>();
+        int cancelled = 0;
+        int replayed = 0;
+        using var guard = new RemoteVoiceKeyGuard(() => false)
+        {
+            ScheduleNative = (_, callback) =>
+            {
+                timers.Add(callback);
+                return () => cancelled++;
+            },
+            ReplayNativeClick = _ => { replayed++; return true; }
+        };
+        guard.SetSuppressedVirtualKeys([mute]);
+        void Tap()
+        {
+            Assert.True(guard.SuppressStickyVirtualKey((mute, true), 0x100, true));
+            Assert.True(guard.SuppressStickyVirtualKey((mute, true), 0x101, true));
+        }
+        Tap();
+        if (offThread)
+        {
+            var thread = new Thread(guard.Clear);
+            thread.Start();
+            thread.Join();
+        }
+        else
+        {
+            guard.Clear();
+            Assert.Equal(1, cancelled);
+        }
+        // A dispatcher callback may already be queued when its timer is stopped.
+        timers[0]();
+        Assert.Equal(1, cancelled);
+        Assert.Equal(0, replayed);
+        Tap();
+        timers[0]();
+        Assert.Equal(0, replayed);
+        timers[1]();
+        Assert.Equal(1, replayed);
+    }
+
+    [Fact]
+    public void RemovedCandidate_DoesNotReplayWhenAnotherRemoteStaysConnected()
+    {
+        Action? timer = null;
+        using var guard = new RemoteVoiceKeyGuard(() => false)
+        {
+            ScheduleNative = (_, callback) => { timer = callback; return () => { }; },
+            ReplayNativeClick = _ => throw new InvalidOperationException("Unexpected replay")
+        };
+        guard.SetSuppressedVirtualKeys([0xAD, 0xAF]);
+        Assert.True(guard.SuppressStickyVirtualKey((0xAD, false), 0x100, true));
+        guard.SetSuppressedVirtualKeys([0xAF]);
+        Assert.NotNull(timer);
+        timer();
+        Assert.True(guard.SuppressStickyVirtualKey((0xAD, false), 0x101, false));
+    }
+
+    [Theory]
+    [InlineData(0xAC)] // Browser Home, #127
+    [InlineData(0xAD)] // Mute, #142
+    public void ConsumerTranslation_BlocksConfiguredPairWithoutConsumingOtherReleases(int vk)
+    {
+        using var guard = new RemoteVoiceKeyGuard(() => false);
+        var callback = typeof(RemoteVoiceKeyGuard).GetMethod("OnKeyboard", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        IntPtr packet = Marshal.AllocHGlobal(24);
+        try
+        {
+            bool Blocked(int flags, int scan = 0, nuint extra = 0)
+            {
+                Marshal.WriteInt32(packet, 0, vk);
+                Marshal.WriteInt32(packet, 4, scan);
+                Marshal.WriteInt32(packet, 8, flags);
+                Marshal.WriteIntPtr(packet, 16, (nint)extra);
+                int message = (flags & 0x80) == 0 ? 0x100 : 0x101;
+                return (IntPtr)callback.Invoke(guard, [0, (IntPtr)message, packet])! == (IntPtr)1;
+            }
+
+            Assert.False(Blocked(0x11));
+            guard.ScheduleNative = (_, _) => () => { };
+            guard.SetSuppressedVirtualKeys([vk]);
+            Assert.False(Blocked(0x11, scan: 1));
+            Assert.False(Blocked(0x13));
+            Assert.False(Blocked(0x11, extra: 123));
+            Assert.True(Blocked(0x31)); // Alt down
+            Assert.True(Blocked(0xB1));
+            Assert.True(Blocked(0x11));
+            Assert.True(Blocked(0xB1)); // Alt changed during press
+            Assert.False(Blocked(0x91));
+            Assert.True(Blocked(0x31));
+            Assert.False(Blocked(0x11, extra: NativeInputSender.SyntheticEventMarker));
+            Assert.False(Blocked(0x91, extra: NativeInputSender.SyntheticEventMarker));
+            Assert.False(Blocked(0x80));
+            guard.SetSuppressedVirtualKeys([]);
+            Assert.True(Blocked(0x91));
+            Assert.False(Blocked(0x91));
+        }
+        finally { Marshal.FreeHGlobal(packet); }
+    }
+
     [Fact]
     public void LongVoiceSession_ContinuesToBlockPhysicalF5Repeats()
     {
@@ -208,6 +314,7 @@ public class RemoteVoiceKeyGuardTests
             const int search = 0xAA;
             Assert.False(IsBlocked(down, search));
 
+            guard.ScheduleNative = (_, _) => () => { };
             guard.IsT1SearchSuppressionEnabled = true;
             Assert.False(IsBlocked(up, search)); // The press arrived before the remote was ready.
             Assert.False(IsBlocked(down, 0x5B)); // Left Windows key
@@ -256,6 +363,7 @@ public class RemoteVoiceKeyGuardTests
 
             Assert.False(IsBlocked(down, browserHome));
 
+            guard.ScheduleNative = (_, _) => () => { };
             guard.IsBrowserHomeSuppressionEnabled = true;
             Assert.False(IsBlocked(up, browserHome)); // The press arrived before the remote was ready.
             Assert.False(IsBlocked(down, standardHome)); // Physical keyboard Home (VK_HOME)
@@ -612,5 +720,82 @@ public class RemoteVoiceKeyGuardTests
             Assert.Equal(0, scheduler.ScheduledCount);
         }
         finally { Marshal.FreeHGlobal(packet); }
+    }
+
+    [Theory]
+    [InlineData(0x100, 0x101)]
+    [InlineData(0x104, 0x105)]
+    public void SetSuppressedVirtualKeys_BlocksPhysicalMediaAndNavKeys_PassesInjectedAndUnconfigured_AndConsumesStickyUp(int down, int up)
+    {
+        using var guard = new RemoteVoiceKeyGuard(() => false);
+        var callback = typeof(RemoteVoiceKeyGuard).GetMethod("OnKeyboard", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        IntPtr packet = Marshal.AllocHGlobal(24);
+        try
+        {
+            for (int i = 0; i < 24; i++) Marshal.WriteByte(packet, i, 0);
+
+            bool IsBlocked(int message, int key, int flags = 0)
+            {
+                Marshal.WriteInt32(packet, 0, key);
+                Marshal.WriteInt32(packet, 8, flags);
+                return (IntPtr)callback.Invoke(guard, [0, (IntPtr)message, packet])! == (IntPtr)1;
+            }
+
+            const int browserBack = 0xA6;
+            const int volumeMute = 0xAD;
+            const int volumeDown = 0xAE;
+            const int volumeUp = 0xAF;
+            const int browserHome = 0xAC;
+            const int f5 = 0x74;
+            const int space = 0x20;
+
+            // F5 (0x74) is handled by dedicated Xiaomi voice guard and ignored by SetSuppressedVirtualKeys.
+            guard.ScheduleNative = (_, _) => () => { };
+            guard.SetSuppressedVirtualKeys([volumeMute, volumeDown, volumeUp, browserBack, f5]);
+            Assert.Equal([browserBack, volumeMute, volumeDown, volumeUp], guard.SuppressedVirtualKeys);
+
+            // Orphan key-up before any blocked key-down passes through.
+            Assert.False(IsBlocked(up, volumeMute));
+
+            // Physical configured keys are blocked on down and up.
+            foreach (int vk in new[] { browserBack, volumeMute, volumeDown, volumeUp })
+            {
+                Assert.True(IsBlocked(down, vk));
+                Assert.True(IsBlocked(down, vk)); // auto-repeat
+                Assert.True(IsBlocked(up, vk));
+            }
+
+            // Injected (SendInput) events always pass through even for configured VKs.
+            Assert.False(IsBlocked(down, volumeMute, 0x10));
+            Assert.False(IsBlocked(up, volumeMute, 0x10));
+            Assert.False(IsBlocked(down, volumeUp, 0x10));
+            Assert.False(IsBlocked(up, volumeUp, 0x10));
+
+            // Unconfigured keys (including Space, BrowserHome when not in set, and F5) pass through.
+            Assert.False(IsBlocked(down, space));
+            Assert.False(IsBlocked(up, space));
+            Assert.False(IsBlocked(down, browserHome));
+            Assert.False(IsBlocked(down, f5));
+
+            // Sticky key-up: if a key is pressed while suppressed and then removed from the set,
+            // its matching release is still consumed once, after which presses pass through.
+            Assert.True(IsBlocked(down, volumeMute));
+            guard.SetSuppressedVirtualKeys([]);
+            Assert.Empty(guard.SuppressedVirtualKeys);
+            Assert.True(IsBlocked(up, volumeMute));
+            Assert.False(IsBlocked(down, volumeMute));
+            Assert.False(IsBlocked(up, volumeMute));
+
+            // Clear() resets sticky state so a subsequent physical key-up is not swallowed.
+            guard.SetSuppressedVirtualKeys([volumeMute]);
+            Assert.True(IsBlocked(down, volumeMute));
+            guard.SetSuppressedVirtualKeys([]);
+            guard.Clear();
+            Assert.False(IsBlocked(up, volumeMute));
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(packet);
+        }
     }
 }

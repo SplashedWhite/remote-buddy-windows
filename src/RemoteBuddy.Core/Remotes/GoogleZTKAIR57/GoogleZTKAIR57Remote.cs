@@ -27,7 +27,6 @@ public sealed class GoogleZTKAIR57Remote : RemoteDefinitionBase
         DropsMultiKeyReleaseFrames: true,
         UsesPreparsedConsumerHid: false,
         UsesGoogleEtwCapture: true,
-        UsesLowNibbleFirstAdpcm: false,
         RequiresPnpVersionReadBeforeVoice: true,
         SupportsAtvvMicExtendKeepalive: false,
         SuppressesBrowserHomeKey: true);
@@ -74,9 +73,20 @@ public sealed class GoogleZTKAIR57Remote : RemoteDefinitionBase
     public override RemoteEtwStrategy EtwStrategy => RemoteEtwStrategy.GoogleZTKAIR57;
     protected override string UsageGuideTitleKey => "Devices_Guide_G9N9N_Title";
     protected override IReadOnlyList<string> UsageGuideStepKeys => GuideSteps;
+    private static readonly Dictionary<RemoteButton, NativeKeyPolicy> NativePolicies =
+        new Dictionary<RemoteButton, NativeKeyPolicy>
+        {
+            [RemoteButton.Home] = NativeKeyPolicy.OnPress(NativeKeyBehavior.BrowserHome),
+            [RemoteButton.Back] = NativeKeyPolicy.Mapped(NativeKeyBehavior.BrowserBack),
+            [RemoteButton.Mute] = NativeKeyPolicy.Mapped(NativeKeyBehavior.Mute),
+            [RemoteButton.VolumeUp] = NativeKeyPolicy.Mapped(NativeKeyBehavior.VolumeUp),
+            [RemoteButton.VolumeDown] = NativeKeyPolicy.Mapped(NativeKeyBehavior.VolumeDown),
+        };
+
     public override RemoteCapabilities Capabilities => SharedCapabilities;
     public override RemoteMappingCanvasSpec MappingCanvas => CanvasSpec;
     public override RemoteCommonPhraseLayout CommonPhraseLayout => SharedLayout;
+    public override IReadOnlyDictionary<RemoteButton, NativeKeyPolicy> NativeKeys => NativePolicies;
 
     public override string GetDisplayName() => "Chromecast Voice Remote (ZTKA-IR57)";
 

@@ -48,6 +48,15 @@ public abstract class XiaomiRemoteDefinitionBase : RemoteDefinitionBase
     public override RemoteEtwStrategy EtwStrategy => RemoteEtwStrategy.Xiaomi;
     protected override string UsageGuideTitleKey => "Devices_Guide_Xiaomi_Title";
     protected override IReadOnlyList<string> UsageGuideStepKeys => GuideSteps;
+    protected static readonly IReadOnlyDictionary<RemoteButton, NativeKeyPolicy> WithVoiceF5 =
+        new Dictionary<RemoteButton, NativeKeyPolicy>
+        {
+            [RemoteButton.Voice] = NativeKeyPolicy.VoiceF5,
+            [RemoteButton.Back] = NativeKeyPolicy.Mapped(NativeKeyBehavior.BrowserBack),
+            [RemoteButton.VolumeUp] = NativeKeyPolicy.Mapped(NativeKeyBehavior.VolumeUp),
+            [RemoteButton.VolumeDown] = NativeKeyPolicy.Mapped(NativeKeyBehavior.VolumeDown),
+        };
+
     public override RemoteMappingCanvasSpec MappingCanvas => CanvasSpec;
     public override RemoteCommonPhraseLayout CommonPhraseLayout => SharedLayout;
 
@@ -83,6 +92,7 @@ public sealed class XiaomiRC001Remote : XiaomiRemoteDefinitionBase
         HasNativeKeyboardNavigation: true);
 
     public override RemoteModelType ModelType => RemoteModelType.XiaomiRC001;
+    public override IReadOnlyDictionary<RemoteButton, NativeKeyPolicy> NativeKeys => WithVoiceF5;
     public override RemoteCapabilities Capabilities => SharedCapabilities;
     public override string GetDisplayName() => AppLocalization.Get("Device_Model_XiaomiRC001");
 
@@ -102,6 +112,7 @@ public sealed class XiaomiRC003Remote : XiaomiRemoteDefinitionBase
         HasNativeKeyboardNavigation: true);
 
     public override RemoteModelType ModelType => RemoteModelType.XiaomiRC003;
+    public override IReadOnlyDictionary<RemoteButton, NativeKeyPolicy> NativeKeys => WithVoiceF5;
     public override IReadOnlyList<ushort> ProductIds { get; } = [XiaomiProtocol.ProductId];
     public override RemoteCapabilities Capabilities => SharedCapabilities;
     public override string GetDisplayName() => AppLocalization.Get("Device_Model_XiaomiRC003");
@@ -115,21 +126,4 @@ public sealed class XiaomiRC003Remote : XiaomiRemoteDefinitionBase
 
     public override bool MatchesPnpId(ushort vendorId, ushort productId) =>
         vendorId == XiaomiProtocol.VendorId && productId == XiaomiProtocol.ProductId;
-}
-
-public sealed class XiaomiARN9Remote : XiaomiRemoteDefinitionBase
-{
-    private static readonly RemoteCapabilities SharedCapabilities = new(
-        HasNativeKeyboardNavigation: true,
-        UsesLowNibbleFirstAdpcm: true);
-
-    public override RemoteModelType ModelType => RemoteModelType.XiaomiARN9;
-    public override RemoteCapabilities Capabilities => SharedCapabilities;
-    public override string GetDisplayName() => AppLocalization.Get("Device_Model_XiaomiARN9");
-
-    public override bool MatchesBluetoothName(string? name) =>
-        !string.IsNullOrWhiteSpace(name) && name.Contains("arn9", StringComparison.OrdinalIgnoreCase);
-
-    public override bool MatchesDisModelNumber(string? modelNumber) =>
-        !string.IsNullOrWhiteSpace(modelNumber) && modelNumber.Contains("ARN9", StringComparison.OrdinalIgnoreCase);
 }

@@ -114,7 +114,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly Dictionary<ulong, RemoteButtonGestures> _gestures = new();
     private readonly Dictionary<ulong, Dictionary<(RemoteButton Button, bool Down), (long Time, InputSource Source)>> _dedup = new();
     private readonly Dictionary<(ulong Address, RemoteButton Button), bool> _buttonLogicalDown = new();
-    private readonly HashSet<(ulong Address, RemoteButton Button, InputSource Source)> _realtimeHidButtons = [];
+    private readonly Dictionary<(ulong Address, RemoteButton Button), InputSource> _activePressSource = new();
     internal Func<long> GetTickCount64ForTest { get; set; } = static () => Environment.TickCount64;
     private readonly Dictionary<(ulong Address, RemoteButton Button), HeldDirectPassthrough> _heldDirectPassthrough = new();
     private readonly CommonPhraseStore _commonPhraseStore;
@@ -164,21 +164,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         NativeInputSender.GetSystemDirectPassthroughRepeatTiming;
     internal Func<ForegroundApplication?> CaptureForegroundApplicationForTest { get; set; } = ForegroundApplication.Capture;
 
-    private bool HasRealtimeHidButton(ulong address, RemoteButton button) =>
-        _realtimeHidButtons.Contains((address, button, InputSource.HidReader)) ||
-        _realtimeHidButtons.Contains((address, button, InputSource.RawInput));
-
-    private void ClearRealtimeHidButtons() => _realtimeHidButtons.Clear();
-
-    private void ClearRealtimeHidButtons(ulong address) =>
-        _realtimeHidButtons.RemoveWhere(key => key.Address == address);
-
-    private void ClearRealtimeHidButtons(ulong address, InputSource source) =>
-        _realtimeHidButtons.RemoveWhere(key => key.Address == address && key.Source == source);
-
     internal void SimulateRealtimeHidSourceExitForTest(ulong address, InputSource source)
     {
-        ClearRealtimeHidButtons(address, source);
+        ClearObservedButtonSources(address, source);
         ResetDeviceGestures(address);
     }
 
@@ -188,6 +176,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _gestures.Clear();
         _dedup.Clear();
         _buttonLogicalDown.Clear();
+        _activePressSource.Clear();
         ReleaseHeldDirectPassthrough(null);
     }
 
@@ -197,6 +186,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _dedup.Remove(address);
         foreach (var key in _buttonLogicalDown.Keys.Where(k => k.Address == address).ToArray())
             _buttonLogicalDown.Remove(key);
+        foreach (var key in _activePressSource.Keys.Where(k => k.Address == address).ToArray())
+            _activePressSource.Remove(key);
         ReleaseHeldDirectPassthrough(address);
         _voiceOverlayDismissHeld.Remove(address);
         string phraseSource = GetPhraseRoutingSource(address);
@@ -228,6 +219,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (clearLogicalDown)
         {
             _buttonLogicalDown[(address, button)] = false;
+            _activePressSource.Remove((address, button));
         }
 
         var remaining = _heldDirectPassthrough.Values.FirstOrDefault(e => e.VirtualKey == entry.VirtualKey);
@@ -538,7 +530,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _voiceKeyGuard = new RemoteVoiceKeyGuard(
             () => Volatile.Read(ref _voiceKeyGuardOwnerAddress) != 0 &&
                 _bluetoothManager.SessionState is BluetoothSessionState.Opening or BluetoothSessionState.Streaming or BluetoothSessionState.Draining,
-            DescribeVoiceSession);
+            DescribeVoiceSession, ScheduleButtonGesture);
         _rawInputReceiver.PhysicalVoiceKeyPressed += OnRawVoiceKey;
 
         GeneralVm = new GeneralViewModel(_configService, _bluetoothManager, mode => RequestOpenWizard?.Invoke(mode), Navigate);
@@ -841,6 +833,69 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 yield return device;
     }
 
+    private (RemoteModelType ModelType, IRemoteDefinition Definition) ResolveEffectiveRemote(RemoteDevice device)
+    {
+        var effectiveModel = device.ModelType != RemoteModelType.Unknown
+            ? device.ModelType
+            : RemoteCatalog.DetectModelTypeByName(device.Name);
+        // Refine by DIS model number (2A24): ZTKA-IR57 shares VID/PID 18D1:9451
+        // with GY3LE but uses a compact key protocol and 8 kHz in-band-header audio.
+        // MultiRemoteBluetoothManager.ConnectedDeviceInformation only describes
+        // the current device; DIS refinement must use this device's own info.
+        var readyInfo = _bluetoothManager.IsDeviceReady(device.BluetoothAddress)
+            ? _bluetoothManager.GetDeviceInformation(device.BluetoothAddress)
+            : null;
+        if (RemoteCatalog.RefineModelTypeFromHardware(effectiveModel, readyInfo) is { } refinedModel)
+        {
+            effectiveModel = refinedModel;
+        }
+        return (effectiveModel, RemoteCatalog.Get(effectiveModel));
+    }
+
+    private void UpdateNativeKeyGuard(IReadOnlyList<RemoteDevice> ready)
+    {
+        var suppressedNativeVks = ready
+            .SelectMany(device => ResolveEffectiveRemote(device).Definition.NativeKeys.Values)
+            .Where(policy => policy.Method == NativeKeyMethod.MatchRemoteReport)
+            .Select(policy => policy.VirtualKey)
+            .Distinct()
+            .OrderBy(static vk => vk)
+            .ToArray();
+        if (!_voiceKeyGuard.SuppressedVirtualKeys.SequenceEqual(suppressedNativeVks))
+        {
+            _voiceKeyGuard.SetSuppressedVirtualKeys(suppressedNativeVks);
+            string keyList = string.Join(", ", suppressedNativeVks.Select(vk => $"0x{vk:X2}"));
+            AppLogger.Info(
+                $"Native remote key guard updated: suppressedKeys=[{keyList}], t1SearchGuard={_voiceKeyGuard.IsT1SearchSuppressionEnabled}, browserHomeGuard={_voiceKeyGuard.IsBrowserHomeSuppressionEnabled}, hookInstalled={_voiceKeyGuardInstalled}, tick={Environment.TickCount64}",
+                "MainViewModel");
+        }
+    }
+
+    // Called only for accepted remote edges. A profile in another application
+    // cannot authorize suppression for this press.
+    private void MatchNativePress(RemoteDevice device, RemoteButton button, ButtonMapping? mapping)
+    {
+        if (_isNewRemoteProbeActive ||
+            !ResolveEffectiveRemote(device).Definition.NativeKeys.TryGetValue(button, out var policy)) return;
+        if (policy is { Method: NativeKeyMethod.DeferF5, Condition: NativeKeyCondition.VoiceWindow })
+        {
+            ulong owner = _bluetoothManager.VoiceDeviceAddress;
+            if (owner == 0 || owner == device.BluetoothAddress)
+            {
+                Volatile.Write(ref _voiceKeyGuardOwnerAddress, device.BluetoothAddress);
+                _voiceKeyGuard.Arm();
+            }
+            return;
+        }
+        if (policy.Method != NativeKeyMethod.MatchRemoteReport) return;
+
+        if (policy.Condition == NativeKeyCondition.RemotePress ||
+            (policy.Condition == NativeKeyCondition.MappingPresent && mapping != null))
+            _voiceKeyGuard.ObserveRemotePress(policy.VirtualKey, device.BluetoothAddress);
+    }
+
+    internal RemoteVoiceKeyGuard NativeGuardForTest => _voiceKeyGuard;
+
     internal void RefreshInputSources() => RefreshInputSources(forceRetry: false);
 
     internal void RefreshInputSources(bool forceRetry)
@@ -856,18 +911,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         var devices = KnownRemotes().DistinctBy(device => device.BluetoothAddress).ToArray();
         var ready = devices.Where(device => _bluetoothManager.IsDeviceReady(device.BluetoothAddress)).ToArray();
-        bool t1SearchSuppressionEnabled = ready.Any(device => device.Definition.Capabilities.SuppressesAcSearchKey);
-        if (_voiceKeyGuard.IsT1SearchSuppressionEnabled != t1SearchSuppressionEnabled)
-        {
-            _voiceKeyGuard.IsT1SearchSuppressionEnabled = t1SearchSuppressionEnabled;
-            AppLogger.Info($"T1 native AC Search guard enabled={t1SearchSuppressionEnabled}, hookInstalled={_voiceKeyGuardInstalled}, tick={Environment.TickCount64}", "MainViewModel");
-        }
-        bool browserHomeSuppressionEnabled = ready.Any(device => device.Definition.Capabilities.SuppressesBrowserHomeKey);
-        if (_voiceKeyGuard.IsBrowserHomeSuppressionEnabled != browserHomeSuppressionEnabled)
-        {
-            _voiceKeyGuard.IsBrowserHomeSuppressionEnabled = browserHomeSuppressionEnabled;
-            AppLogger.Info($"Native Browser Home guard enabled={browserHomeSuppressionEnabled}, hookInstalled={_voiceKeyGuardInstalled}, tick={Environment.TickCount64}", "MainViewModel");
-        }
+        UpdateNativeKeyGuard(ready);
         bool physicalF5SuppressionEnabled = ready.Any(device => NeedsPhysicalF5Guard(device.BluetoothAddress));
         if (_voiceKeyGuard.IsPhysicalF5SuppressionEnabled != physicalF5SuppressionEnabled)
         {
@@ -890,7 +934,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             _loggedButtonRoutes.RemoveWhere(entry => entry.Address == address);
             _loggedMappingResolutions.RemoveWhere(entry => entry.Address == address);
-            ClearRealtimeHidButtons(address);
+            ClearObservedButtonSources(address);
             ResetDeviceGestures(address);
             lock (_etwProbeLock)
             {
@@ -911,21 +955,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             .ToDictionary(group => group.Key, group => group.First());
         var wanted = devices.Select(device =>
         {
-            var effectiveModel = device.ModelType != RemoteModelType.Unknown
-                ? device.ModelType
-                : RemoteCatalog.DetectModelTypeByName(device.Name);
-            // Refine by DIS model number (2A24): ZTKA-IR57 shares VID/PID 18D1:9451
-            // with GY3LE but uses a compact key protocol and 8 kHz in-band-header audio.
-            // MultiRemoteBluetoothManager.ConnectedDeviceInformation only describes
-            // the current device; DIS refinement must use this device's own info.
-            var readyInfo = _bluetoothManager.IsDeviceReady(device.BluetoothAddress)
-                ? _bluetoothManager.GetDeviceInformation(device.BluetoothAddress)
-                : null;
-            if (RemoteCatalog.RefineModelTypeFromHardware(effectiveModel, readyInfo) is { } refinedModel)
-            {
-                effectiveModel = refinedModel;
-            }
-            var definition = RemoteCatalog.Get(effectiveModel);
+            var (_, definition) = ResolveEffectiveRemote(device);
             var protocol = ChromecastEtwReceiver.FromStrategy(definition.EtwStrategy);
             EtwAttributeFilter filter = default;
             if (definition.Capabilities.UsesGoogleEtwCapture)
@@ -1054,6 +1084,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
             if (_hidReaders.GetValueOrDefault(address) == reader)
                 HandleDeviceButton(address, button, down, InputSource.HidReader);
         });
+        reader.PhysicalVoiceKeyPressed += () => RunOnUi(() =>
+        {
+            if (_hidReaders.GetValueOrDefault(address) == reader && _bluetoothManager.IsDeviceReady(address))
+                MatchNativePress(device, RemoteButton.Voice, null);
+        });
         reader.ReadEnded += () => RunOnUi(() => RemoveHidReader(address, reader));
         if (!reader.Start(info.Path, info.InputReportByteLength, device.ModelType, info))
         {
@@ -1067,7 +1102,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (_hidReaders.GetValueOrDefault(address) != reader) return;
         _hidReaders.Remove(address);
         reader.Dispose();
-        ClearRealtimeHidButtons(address, InputSource.HidReader);
+        ClearObservedButtonSources(address, InputSource.HidReader);
         ResetDeviceGestures(address);
     }
 
@@ -1648,7 +1683,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
             if (!anyConnected || address == 0)
             {
-                ClearRealtimeHidButtons();
+                ClearObservedButtonSources();
                 ResetGestures();
                 _rawInputReceiver.ResetDeviceState();
                 lock (_etwProbeLock)
@@ -1659,7 +1694,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
             else
             {
-                ClearRealtimeHidButtons(address);
+                ClearObservedButtonSources(address);
                 ResetDeviceGestures(address);
                 lock (_etwProbeLock)
                 {
@@ -1915,6 +1950,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         RunOnUi(() =>
         {
             var device = KnownRemotes().FirstOrDefault(d => d.BluetoothAddress == resolved);
+            if (device != null && _bluetoothManager.IsDeviceReady(resolved))
+                MatchNativePress(device, RemoteButton.Voice, null);
             if (ActiveOnboardingVm is { CurrentWizardStep: WizardStep.ButtonTest } onboarding)
                 onboarding.NotifyButtonPressed(RemoteButton.Voice, resolved);
             else if (ActiveOnboardingVm == null && device != null)
@@ -1966,7 +2003,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         AppLogger.Debug($"VoiceKeyGuard updated: SuppressionEnabled={_voiceKeyGuard.IsSuppressionEnabled} (Shortcut='{shortcut}')", "MainViewModel");
     }
 
-    private IntPtr _registeredHwnd = IntPtr.Zero;
+    internal bool RawInputRegistered { get; set; }
     private bool _isNewRemoteProbeActive;
     private ulong[] _probeSuspendedConnectedAddresses = [];
 
@@ -1994,8 +2031,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         CancelEtwTasks();
         _chromecastButtonReceiver.Stop();
         _readyAddresses.Clear();
-        ClearRealtimeHidButtons();
+        ClearObservedButtonSources();
         ResetGestures();
+        _voiceKeyGuard.SetSuppressedVirtualKeys([]);
         _voiceKeyGuard.IsPhysicalF5SuppressionEnabled = false;
         _voiceKeyGuard.Clear();
         Volatile.Write(ref _voiceKeyGuardOwnerAddress, 0);
@@ -2068,18 +2106,19 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     public void RegisterRawInput(IntPtr hwnd)
     {
-        _registeredHwnd = hwnd;
         if (!_voiceKeyGuardInstalled)
         {
             bool installed = _voiceKeyGuard.Install();
             int win32Error = installed ? 0 : Marshal.GetLastPInvokeError();
             _voiceKeyGuardInstalled = installed;
+            string suppressedKeys = string.Join(", ", _voiceKeyGuard.SuppressedVirtualKeys.Select(vk => $"0x{vk:X2}"));
             AppLogger.Info($"Remote voice keyboard hook installed={installed}, win32Error={win32Error}, " +
+                $"suppressedNativeKeys=[{suppressedKeys}], " +
                 $"t1SearchGuardEnabled={_voiceKeyGuard.IsT1SearchSuppressionEnabled}, " +
                 $"browserHomeGuardEnabled={_voiceKeyGuard.IsBrowserHomeSuppressionEnabled}, " +
                 $"physicalF5GuardEnabled={_voiceKeyGuard.IsPhysicalF5SuppressionEnabled}, tick={Environment.TickCount64}", "MainViewModel");
         }
-        _rawInputReceiver.Register(hwnd);
+        RawInputRegistered = _rawInputReceiver.Register(hwnd);
     }
     public void ProcessRawInput(IntPtr lParam)
     {
@@ -2092,8 +2131,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     internal void ObserveAppCommand(IntPtr lParam)
     {
+        const int browserBackwardCommand = 1;
         const int browserSearchCommand = 5;
         const int browserHomeCommand = 7;
+        const int volumeMuteCommand = 8;
+        const int volumeDownCommand = 9;
+        const int volumeUpCommand = 10;
         int commandAndDevice = (int)(lParam.ToInt64() >> 16) & 0xFFFF;
         int command = commandAndDevice & 0x0FFF;
 
@@ -2108,6 +2151,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
             AppLogger.Info($"Browser Home WM_APPCOMMAND received by Remote Buddy: command={browserHomeCommand}, " +
                 $"deviceFlags=0x{commandAndDevice & 0xF000:X4}, hookInstalled={_voiceKeyGuardInstalled}, " +
                 $"tick={Environment.TickCount64}", "MainViewModel");
+        }
+        else
+        {
+            int suppressedVk = command switch
+            {
+                browserBackwardCommand => 0xA6,
+                volumeMuteCommand => 0xAD,
+                volumeDownCommand => 0xAE,
+                volumeUpCommand => 0xAF,
+                _ => 0
+            };
+            if (suppressedVk != 0 && _voiceKeyGuard.SuppressedVirtualKeys.Contains(suppressedVk))
+            {
+                AppLogger.Info($"Native remote key WM_APPCOMMAND received by Remote Buddy: command={command}, " +
+                    $"vk=0x{suppressedVk:X2}, deviceFlags=0x{commandAndDevice & 0xF000:X4}, " +
+                    $"hookInstalled={_voiceKeyGuardInstalled}, tick={Environment.TickCount64}", "MainViewModel");
+            }
         }
     }
 
@@ -2126,7 +2186,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         return ResolveRawSource(handle, path)?.ModelType ?? RemoteModelType.Unknown;
     }
 
-    private bool IsTargetDevice(IntPtr handle, string path)
+    internal bool IsTargetDevice(IntPtr handle, string path)
     {
         if (_rawAddresses.TryGetValue(handle, out ulong address) &&
             _bluetoothManager.IsDeviceReady(address)) return true;
@@ -2147,20 +2207,19 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private void OnRawVoiceKey(IntPtr handle)
     {
         ulong source = _rawAddresses.GetValueOrDefault(handle);
-        ulong owner = _bluetoothManager.VoiceDeviceAddress;
-        if (NeedsPhysicalF5Guard(source) && (owner == 0 || source == owner))
-        {
-            Volatile.Write(ref _voiceKeyGuardOwnerAddress, source);
-            _voiceKeyGuard.Arm();
-        }
+        if (source != 0 && _bluetoothManager.IsDeviceReady(source) &&
+            KnownRemotes().FirstOrDefault(d => d.BluetoothAddress == source) is { } device)
+            MatchNativePress(device, RemoteButton.Voice, null);
     }
 
     internal bool IsPhysicalF5GuardEnabledForTest => _voiceKeyGuard.IsPhysicalF5SuppressionEnabled;
+    internal IReadOnlyCollection<int> SuppressedNativeVirtualKeysForTest => _voiceKeyGuard.SuppressedVirtualKeys;
     internal ulong VoiceKeyGuardOwnerAddressForTest => Volatile.Read(ref _voiceKeyGuardOwnerAddress);
 
     internal bool NeedsPhysicalF5Guard(ulong address) => address != 0 &&
         KnownRemotes().Any(device => device.BluetoothAddress == address &&
-            device.ModelType is RemoteModelType.XiaomiRC001 or RemoteModelType.XiaomiRC003);
+            ResolveEffectiveRemote(device).Definition.NativeKeys.TryGetValue(RemoteButton.Voice, out var policy) &&
+            policy is { Method: NativeKeyMethod.DeferF5, Condition: NativeKeyCondition.VoiceWindow });
 
     private void OnRawButtonEvent(IntPtr handle, RemoteButton button, bool isDown)
     {
@@ -2186,35 +2245,41 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (isDown && button is not (RemoteButton.Voice or RemoteButton.None))
             RecordOrdinaryButton(sourceDevice, button, source);
 
-        if (ActiveOnboardingVm is { } onboarding)
+        if (ActiveOnboardingVm is { } activeOnboarding &&
+            activeOnboarding.SelectedDevice?.BluetoothAddress != address)
         {
-            if (onboarding.SelectedDevice?.BluetoothAddress != address)
-            {
-                LogButtonRoute("different remote selected in wizard");
-                return;
-            }
-            LogButtonRoute("routed to wizard");
-            if (isDown) onboarding.NotifyButtonPressed(button, address);
-            if (button != RemoteButton.Voice || onboarding.CurrentWizardStep is not
-                (WizardStep.AudioTest or WizardStep.TranscriptionVerify)) return;
+            LogButtonRoute("different remote selected in wizard");
+            return;
         }
 
-        // Once a real-time HID source (DirectHid/RawInput) delivers a button on this
-        // connection, ETW reports for the same (device, button) are delayed kernel-buffered
-        // echoes (often >150ms later after the HID release) and must not re-trigger or
-        // prematurely release a subsequent press.
-        // Assumption: for a connected device, the set of buttons deliverable by an active
-        // real-time HID source stays consistent while that source remains attached.
-        // Ownership is tracked per real-time source and cleared only when that source
-        // exits or the device disconnects, not on ETW rebuilds or UI gesture resets.
-        if (source is InputSource.HidReader or InputSource.RawInput)
+        bool wasDown = _buttonLogicalDown.GetValueOrDefault((address, button), false);
+
+        // A promotion must still allow the source that opened a held press to close it.
+        if (source != InputSource.Direct)
         {
-            _realtimeHidButtons.Add((address, button, source));
+            if (ResolveButtonChannel(sourceDevice, button, source, isDown, wasDown) is { } winner && winner != source)
+            {
+                bool releaseOfActivePress = !isDown && wasDown &&
+                    _activePressSource.TryGetValue((address, button), out var activeSource) &&
+                    activeSource == source;
+                if (!releaseOfActivePress)
+                {
+                    LogButtonRoute($"suppressed lower-priority source (active={winner})");
+                    return;
+                }
+            }
         }
-        else if (source == InputSource.Etw && HasRealtimeHidButton(address, button))
+
+        if (ActiveOnboardingVm is { } onboarding)
         {
-            LogButtonRoute("suppressed ETW echo (real-time HID active)");
-            return;
+            LogButtonRoute("routed to wizard");
+            if (isDown)
+            {
+                MatchNativePress(sourceDevice, button, sourceDevice.ResolveButtonMapping(button, null));
+                onboarding.NotifyButtonPressed(button, address);
+            }
+            if (button != RemoteButton.Voice || onboarding.CurrentWizardStep is not
+                (WizardStep.AudioTest or WizardStep.TranscriptionVerify)) return;
         }
 
         long now = GetTickCount64ForTest();
@@ -2223,7 +2288,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
             deviceDedup = new Dictionary<(RemoteButton, bool), (long, InputSource)>();
             _dedup[address] = deviceDedup;
         }
-        bool wasDown = _buttonLogicalDown.GetValueOrDefault((address, button), false);
         if (wasDown == isDown)
         {
             LogButtonRoute("duplicate edge");
@@ -2241,6 +2305,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         deviceDedup[(button, isDown)] = (now, source);
         _buttonLogicalDown[(address, button)] = isDown;
+        if (isDown) _activePressSource[(address, button)] = source;
+        else _activePressSource.Remove((address, button));
+        // Resolve once for both native suppression and dispatch, including cases
+        // where the mapping preview or phrase overlay consumes this button.
+        ForegroundApplication? foreground = null;
+        ButtonMapping? mapping = null;
+        bool usesApplicationOverride = false;
+        if (isDown)
+        {
+            if (button != RemoteButton.Voice)
+            {
+                if (sourceDevice.ApplicationButtonProfiles.Count != 0) foreground = CaptureForegroundApplicationForTest();
+                mapping = sourceDevice.ResolveButtonMapping(button, foreground?.ExecutablePath, foreground?.PackageFamilyName, out usesApplicationOverride);
+            }
+            if (ActiveOnboardingVm == null) MatchNativePress(sourceDevice, button, mapping);
+        }
         if (ActiveOnboardingVm == null) ShowMappingPress(button, isDown, sourceDevice);
 
         if (button == RemoteButton.Menu && RemoteDevice.IsNativeKeyboardPassthroughButton(sourceDevice.ModelType, button))
@@ -2317,8 +2397,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         if (wasDown) return;
 
-        var foreground = sourceDevice.ApplicationButtonProfiles.Count == 0 ? null : CaptureForegroundApplicationForTest();
-        var mapping = sourceDevice.ResolveButtonMapping(button, foreground?.ExecutablePath, foreground?.PackageFamilyName, out bool usesApplicationOverride);
         LogMappingResolution(sourceDevice, button, source, foreground, mapping, usesApplicationOverride);
         if (mapping != null &&
             ButtonActionCatalog.SupportsDirectPassthrough(button) &&
@@ -2422,14 +2500,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private void RecordOrdinaryButton(RemoteDevice sourceDevice, RemoteButton button, InputSource source)
     {
         ulong address = sourceDevice.BluetoothAddress;
-        var captureSource = source switch
-        {
-            InputSource.RawInput => OrdinaryButtonCaptureSource.RawInput,
-            InputSource.HidReader => OrdinaryButtonCaptureSource.DirectHid,
-            InputSource.Etw => OrdinaryButtonCaptureSource.Etw,
-            InputSource.Gatt => OrdinaryButtonCaptureSource.Gatt,
-            _ => OrdinaryButtonCaptureSource.None
-        };
+        var captureSource = CaptureSource(source);
         if (source == InputSource.Gatt)
         {
             bool newlyObservedGatt = (sourceDevice.OrdinaryButtonCaptureSources & OrdinaryButtonCaptureSource.Gatt) == 0;
@@ -2857,13 +2928,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 $"voiceMode={dev?.VoiceButtonMode.ToString() ?? "unknown"} " +
                 $"buttonCapture={dev?.OrdinaryButtonCapture.ToString() ?? "unknown"} " +
                 $"captureSources={dev?.OrdinaryButtonCaptureSources.ToString() ?? "None"}";
-            modelDescriptions.Add($"{modelType}{hwDetail}{fwDetail} {identity} {details}");
+            modelDescriptions.Add($"{modelType}{hwDetail}{fwDetail} {identity} {details} {DescribeButtonChannels(dev)}");
         }
 
         if (modelDescriptions.Count == 0 &&
             _configService.Current.Devices.FirstOrDefault(d => d.Id == _configService.Current.SelectedDeviceId) is { } selected)
         {
-            modelDescriptions.Add($"{selected.ModelType} (selected) addr=0x{selected.BluetoothAddress:X12} name='{selected.Name}'");
+            modelDescriptions.Add($"{selected.ModelType} (selected) addr=0x{selected.BluetoothAddress:X12} name='{selected.Name}' {DescribeButtonChannels(selected)}");
         }
 
         string remoteModelSummary = modelDescriptions.Count > 0 ? string.Join(", ", modelDescriptions) : "none";
@@ -2931,7 +3002,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             ApplicationButtonProfileCount: appProfileCount,
             SettingsSaveFailed: _configService.HasSaveFailure,
             BrowserHomeGuardEnabled: _voiceKeyGuard.IsBrowserHomeSuppressionEnabled,
-            PhysicalF5GuardEnabled: _voiceKeyGuard.IsPhysicalF5SuppressionEnabled);
+            PhysicalF5GuardEnabled: _voiceKeyGuard.IsPhysicalF5SuppressionEnabled,
+            SuppressedNativeKeys: _voiceKeyGuard.SuppressedVirtualKeys.Select(vk => $"0x{vk:X2}").ToArray());
     }
 
     public void HandleDeviceRemoval(IntPtr hDevice)
@@ -2939,9 +3011,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         AppLogger.Info($"Device removal notification received for hDevice=0x{hDevice:X}", "MainViewModel");
         _nonTargetRawHandles.Remove(hDevice);
         _rawInputReceiver.ResetDeviceState(hDevice);
-        if (_rawAddresses.Remove(hDevice, out ulong address))
+        if (_rawAddresses.Remove(hDevice, out ulong address) && !_rawAddresses.ContainsValue(address))
         {
-            ClearRealtimeHidButtons(address, InputSource.RawInput);
+            ClearObservedButtonSources(address, InputSource.RawInput);
             ResetDeviceGestures(address);
         }
     }
@@ -3265,7 +3337,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         CloseCommonPhraseOverlay();
         _usbKeyboardDriver.Dispose();
         _voiceKeyGuard.Dispose();
-        ClearRealtimeHidButtons();
+        ClearObservedButtonSources();
         ResetGestures();
         GeneralVm.PreferencesChanged -= OnGeneralPreferencesChanged;
         AppIntegrationVm.SettingsChanged -= CancelPendingAppFocus;
@@ -3282,6 +3354,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         DevicesVm.DevicesChanged -= OnDevicesChanged;
         DevicesVm.Dispose();
         _rawInputReceiver.Dispose();
+        FlushChannelSave();
     }
 
     private void OnGeneralPreferencesChanged()

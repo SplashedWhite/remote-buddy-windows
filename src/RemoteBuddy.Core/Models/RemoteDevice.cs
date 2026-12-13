@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Remote Buddy Contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
+using System.Collections.Concurrent;
 using System.Text.Json.Serialization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using RemoteBuddy.Core.Localization;
@@ -14,8 +15,7 @@ public enum RemoteModelType
     Unknown = 0,
     XiaomiRC001,
     XiaomiRC003,
-    XiaomiARN9,
-    GoogleG9N9N,
+    GoogleG9N9N = 4,
     GoogleGY3LE,
     GoogleZTKAIR57,
     T1Remote
@@ -45,8 +45,13 @@ public enum OrdinaryButtonCaptureSource
     Gatt = 8
 }
 
+public sealed record ButtonChannelPreference(
+    OrdinaryButtonCaptureSource Source, RemoteModelType Model, string? Firmware, ushort? ProductVersion);
+
 public partial class RemoteDevice : ObservableObject
 {
+    public ConcurrentDictionary<RemoteButton, ButtonChannelPreference> PreferredButtonChannels { get; set; } = [];
+
     [ObservableProperty]
     private string _id = string.Empty;
 

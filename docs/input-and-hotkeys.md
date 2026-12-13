@@ -31,11 +31,19 @@
   * 若要彻底“吞掉（Block）”原始按键，传统 Windows API 需要使用低级键盘钩子 `SetWindowsHookEx(WH_KEYBOARD_LL)`；
   * 但是，[KBDLLHOOKSTRUCT 结构体](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-kbdllhookstruct) **根本不包含设备句柄 `hDevice`**！
   * 如果在全局钩子中直接拦截并返回 1，会导致用户电脑自带的物理键盘对应按键也被误拦截。
-普通键当前采用附加映射。遥控器的原生菜单键（`VK_APPS`，`0x5D`）交给 Windows 处理，不做映射。语音链路另有针对物理 F5 的防护，是否启用取决于目标输入法快捷键。
+同一次按键可能从多个通道到达。Remote Buddy 为每台遥控器的每个普通键自动学习首选通道，优先级依次为直接 HID、Raw Input、GATT、ETW。只有同一通道上完整的按下和松开才会更新设备配置。重新连接时优先复用可用通道，型号、固件或 HID 版本发生已知变化时重新学习。无需手动设置。
 
-T1-Remote 的语音键可能同时发送 Consumer Control `AC Search`（`0x0221`），Windows 可能通过 `WM_APPCOMMAND` 打开搜索面板。已配置的 T1 连接就绪期间，低级钩子只在 Windows 实际投递物理 `VK_BROWSER_SEARCH` 时拦截。语音仍由 ATVV 控制。低级钩子无法区分设备，因此这段时间其他键盘上专用的搜索键也会受影响。`Win+S`、Windows 键和注入的快捷键照常工作。诊断日志分别记录 T1 的原始搜索报文、钩子收到的搜索键，以及 Remote Buddy 窗口收到的搜索命令。搜索命令发给其他应用时，Remote Buddy 的窗口日志不会看到它。
+通道退出后立即回退。如果通道仍显示可用却一直没有报文，备用通道的第一次按键可能被忽略。若收到一次完整的备用按键，至少一秒后同一备用通道再次按下，期间首选通道仍无事件，就会重新学习。首选通道事件后 500 毫秒内的重复松开不计入这项判断。复制诊断中的 `preferredChannels` 显示已保存的选择。
 
-发送 Consumer Control `AC Home`（`0x0223`）的遥控器（Google G9N9N / GY3LE 与 T1-Remote）在连接就绪期间，低级钩子会拦截物理 `VK_BROWSER_HOME`（`0xAC`），阻止 Windows 原生打开浏览器首页；标准物理键盘的 `Home` 键为 `VK_HOME`（`0x24`），不受影响。诊断日志同时记录钩子收到的 `0xAC` 事件与 Remote Buddy 窗口收到的 `WM_APPCOMMAND`（`APPCOMMAND_BROWSER_HOME = 7`）。
+每款遥控器的 `NativeKeys` 声明按键的 Windows 原生行为、抑制条件和处理方式。Google 三款遥控器和 T1 的主页键、T1 语音键对应的搜索键按遥控器报文匹配。小米 RC001 和 RC003 的语音键走独立的 F5 延迟判断。
+
+返回键、音量键和支持静音的型号上的静音键由当前前台应用的有效映射处理。默认音量和静音也由应用执行一次。清除某个手势后，该手势不执行动作，其余手势仍有效。没有对应映射时保留系统行为。应用专属设置只作用于匹配的前台应用。
+
+Windows 键盘钩子无法直接识别设备。程序在 120 毫秒内匹配同一虚拟键的系统事件和遥控器报文，匹配后拦截原生动作。系统事件先到时，若未等到遥控器报文，会补发带本程序标记的按键。因此外接键盘的同名键可能略有延迟，同时操作两台设备仍可能误判。程序自身的输出直接放行。钩子还识别扫描码和额外信息均为零的扩展注入事件（忽略 Alt 标志后的 `0x11`、`0x91`）。诊断中 `SuppressedNativeKeys` 表示候选按键，`Native key matched` 和 `Native key unmatched` 分别记录匹配与补发结果。若报文延迟超过窗口或系统只投递 `WM_APPCOMMAND`，原生动作仍可能发生。
+
+T1-Remote 的语音键可能同时发送 Consumer Control `AC Search`（`0x0221`），Windows 可能通过 `WM_APPCOMMAND` 打开搜索面板。已配置的 T1 连接就绪期间，低级钩子只在 Windows 实际投递 `VK_BROWSER_SEARCH` 时拦截。语音仍由 ATVV 控制。`Win+S`、Windows 键和 Remote Buddy 发送的快捷键照常工作。诊断日志分别记录 T1 的原始搜索报文、钩子收到的搜索键，以及 Remote Buddy 窗口收到的搜索命令。搜索命令发给其他应用时，Remote Buddy 的窗口日志不会看到它。
+
+发送 Consumer Control `AC Home`（`0x0223`）的遥控器（Google G9N9N / GY3LE 与 T1-Remote）在连接就绪期间，低级钩子会拦截 `VK_BROWSER_HOME`（`0xAC`），阻止 Windows 原生打开浏览器首页；标准物理键盘的 `Home` 键为 `VK_HOME`（`0x24`），不受影响。诊断日志同时记录钩子收到的 `0xAC` 事件与 Remote Buddy 窗口收到的 `WM_APPCOMMAND`（`APPCOMMAND_BROWSER_HOME = 7`）。
 
 ---
 
@@ -170,7 +178,7 @@ public static class NativeInputSender
 * **非原生键盘遥控器（如 Google Chromecast G9N9N / GY3LE）**：
   * 仅限 `SingleClick` 配置「按键直通」，支持 **方向上 / 下 / 左 / 右**（`VK_UP` `0x26`、`VK_DOWN` `0x28`、`VK_LEFT` `0x25`、`VK_RIGHT` `0x27`）以及 **OK（确定）**（映射为**空格键 `VK_SPACE` `0x20`**）。
   * 启用「按键直通」后，同一按键的 `DoubleClick` 与 `LongPress` 手势会被抑制并锁定，其余功能键不提供该选项。
-* **原生键盘导航遥控器（小米 RC001 / RC003 / ARN9、T1-Remote）**：
+* **原生键盘导航遥控器（小米 RC001 / RC003、T1-Remote）**：
   * 方向键、OK（原生 `Enter`）与菜单键在 Windows 上直接由系统原生键盘通道传递，映射界面会将其锁定为原生直通，不使用软件 `SendInput` 直通分支。
 
 ### 2. 长按自动连发与安全释放
