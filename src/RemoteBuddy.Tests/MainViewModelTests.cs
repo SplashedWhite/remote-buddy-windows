@@ -5254,4 +5254,533 @@ public class MainViewModelTests
         public bool IsForeground(AppFocusTarget target) => true;
         public Task<AppFocusResult> FocusAsync(AppFocusTarget target, Func<bool> isVoiceLive, CancellationToken cancellationToken) => Completion.Task;
     }
+
+    [Fact]
+    public void UsbIpCustomShortcut_UpdatesDriverRequirementAcrossBaseAppOverrideAndDeviceRemoval()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"rb-usbip-req-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new ConfigService(path);
+            config.Current.InputTool.Tool = TargetInputTool.WeChatInput;
+            var dev = new RemoteDevice
+            {
+                Id = "g9",
+                Name = "Chromecast Remote",
+                BluetoothAddress = 0x112233445566,
+                ModelType = RemoteModelType.GoogleG9N9N,
+                Mappings = RemoteDevice.CreateDefaultMappings(RemoteModelType.GoogleG9N9N)
+            };
+            config.Current.Devices.Add(dev);
+            config.Current.SelectedDeviceId = dev.Id;
+
+            var bt = new TestBluetoothManager();
+            using var vm = new MainViewModel(config, bt, executeMapping: null, loadUsbKeyboard: () => null, isAdministrator: () => true);
+            var driver = Assert.IsType<UsbKeyboardDriverViewModel>(vm.EnvironmentVm.UsbKeyboardDriver);
+            Assert.False(driver.IsRequired);
+
+            // Base mapping enables USB/IP custom shortcut -> driver becomes required.
+            vm.MappingVm.BeginEdit(RemoteButton.YouTube, ButtonTrigger.SingleClick);
+            vm.MappingVm.ApplyCustomShortcut("Ctrl+Alt+O", ButtonAction.CustomShortcut, ShortcutDeliveryMode.UsbIpKeyboard);
+            Assert.True(driver.IsRequired);
+
+            // Switching back to Standard -> driver no longer required.
+            vm.MappingVm.UseUsbIpForCustomShortcut = false;
+            Assert.False(driver.IsRequired);
+
+            // Per-app override with USB/IP custom shortcut -> driver becomes required.
+            vm.MappingVm.AddApplicationMapping(@"C:\Apps\doubao.exe");
+            vm.MappingVm.BeginEdit(RemoteButton.Netflix, ButtonTrigger.SingleClick);
+            vm.MappingVm.ApplyCustomShortcut("Ctrl+Shift+O", ButtonAction.CustomShortcut, ShortcutDeliveryMode.UsbIpKeyboard);
+            Assert.True(driver.IsRequired);
+
+            // Removing the device drops the USB/IP requirement.
+            vm.DevicesVm.RemoveDevice(dev);
+            Assert.False(driver.IsRequired);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    private sealed class BlockingUsbKeyboardSender : IUsbKeyboardSender
+    {
+        private readonly object _sync = new();
+        private readonly List<string> _events = [];
+        public TaskCompletionSource ClickEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ManualResetEventSlim AllowClickFinish { get; } = new(false);
+        public string? BlockShortcut { get; set; }
+        public bool NextClickResult { get; set; } = true;
+        public Func<string, Exception?>? ThrowOnClick { get; set; }
+        public bool IsReady => true;
+
+        public bool SendDown(string shortcut)
+        {
+            lock (_sync) _events.Add($"down:{shortcut}");
+            return true;
+        }
+
+        public bool Release()
+        {
+            lock (_sync) _events.Add("release");
+            return true;
+        }
+
+        public bool SendClick(string shortcut)
+        {
+            if (ThrowOnClick?.Invoke(shortcut) is { } ex) throw ex;
+            lock (_sync) _events.Add($"click-start:{shortcut}");
+            if (BlockShortcut == null || string.Equals(BlockShortcut, shortcut, StringComparison.Ordinal))
+            {
+                ClickEntered.TrySetResult();
+                AllowClickFinish.Wait(TimeSpan.FromSeconds(10));
+            }
+            lock (_sync) _events.Add($"click-end:{shortcut}");
+            return NextClickResult;
+        }
+
+        public string[] SnapshotEvents()
+        {
+            lock (_sync) return [.. _events];
+        }
+
+        public void Dispose()
+        {
+            AllowClickFinish.Set();
+            AllowClickFinish.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task UsbIpCustomShortcut_ActivatesAndDispatchesViaUsbIpKeyboardWithoutSendInput()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"rb-usbip-dispatch-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new ConfigService(path);
+            config.Update(cfg =>
+            {
+                cfg.InputTool.Tool = TargetInputTool.WeChatInput;
+                cfg.HideSuccessActionFeedback = false;
+                cfg.Devices.Add(new RemoteDevice
+                {
+                    Id = "g9",
+                    Name = "Chromecast Remote",
+                    BluetoothAddress = 0x112233445566,
+                    ModelType = RemoteModelType.GoogleG9N9N,
+                    Mappings =
+                    [
+                        new ButtonMapping
+                        {
+                            Button = RemoteButton.YouTube,
+                            SingleClick = new ConfiguredButtonAction
+                            {
+                                Action = ButtonAction.CustomShortcut,
+                                Shortcut = "Ctrl+Alt+O",
+                                DeliveryMode = ShortcutDeliveryMode.UsbIpKeyboard
+                            }
+                        }
+                    ]
+                });
+            });
+            var bt = new TestBluetoothManager { IsConnected = true, IsReady = true, ConnectedDeviceAddress = 0x112233445566 };
+            bt.ReadyAddresses.Add(bt.ConnectedDeviceAddress);
+
+            var fakeUsb = new FakeUsbKeyboardSender();
+            int loadCalls = 0;
+            int activateCalls = 0;
+            var sendInputCalls = new List<string>();
+            using var vm = new MainViewModel(config, bt, executeMapping: null,
+                loadUsbKeyboard: () => { loadCalls++; return fakeUsb; },
+                isAdministrator: () => true,
+                activateUsbKeyboard: _ => { activateCalls++; return true; })
+            {
+                SendShortcutClickForTest = shortcut => { sendInputCalls.Add(shortcut); return true; }
+            };
+
+            var driver = Assert.IsType<UsbKeyboardDriverViewModel>(vm.EnvironmentVm.UsbKeyboardDriver);
+            Assert.True(driver.IsRequired);
+            await driver.PendingOperation;
+            Assert.Equal(1, loadCalls);
+            Assert.Equal(0, activateCalls);
+            Assert.Null(driver.ReadyKeyboard);
+
+            var usbShortcut = config.Current.Devices[0].Mappings[0].GetConfiguredAction(ButtonTrigger.SingleClick);
+            vm.ExecuteButtonAction(bt.ConnectedDeviceAddress, RemoteButton.YouTube, usbShortcut);
+
+            await vm.PendingUsbIpShortcutTaskForTest.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, loadCalls);
+            Assert.Equal(1, activateCalls);
+            Assert.Same(fakeUsb, driver.ReadyKeyboard);
+            Assert.Equal(["Ctrl+Alt+O"], fakeUsb.ClickCalls);
+            Assert.Empty(sendInputCalls);
+            Assert.False(vm.HasWarningBanner);
+            Assert.Equal(ActionFeedbackKind.Success, vm.ActionFeedbackCenter.CurrentPresentation?.Kind);
+
+            // Subsequent presses reuse the already-activated keyboard without re-activating.
+            vm.ExecuteButtonAction(bt.ConnectedDeviceAddress, RemoteButton.YouTube, usbShortcut);
+            await vm.PendingUsbIpShortcutTaskForTest.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(1, activateCalls);
+            Assert.Equal(["Ctrl+Alt+O", "Ctrl+Alt+O"], fakeUsb.ClickCalls);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void UsbIpCustomShortcut_WithoutAdministrator_ShowsAdminWarningAndDoesNotSend()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"rb-usbip-noadmin-custom-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new ConfigService(path);
+            config.Current.InputTool.Tool = TargetInputTool.WeChatInput;
+            var dev = new RemoteDevice
+            {
+                Id = "g9",
+                Name = "Chromecast Remote",
+                BluetoothAddress = 0x112233445566,
+                ModelType = RemoteModelType.GoogleG9N9N,
+                Mappings =
+                [
+                    new ButtonMapping
+                    {
+                        Button = RemoteButton.YouTube,
+                        SingleClick = new ConfiguredButtonAction
+                        {
+                            Action = ButtonAction.CustomShortcut,
+                            Shortcut = "Ctrl+Alt+O",
+                            DeliveryMode = ShortcutDeliveryMode.UsbIpKeyboard
+                        }
+                    }
+                ]
+            };
+            config.Current.Devices.Add(dev);
+
+            var bt = new TestBluetoothManager { IsConnected = true, IsReady = true, ConnectedDeviceAddress = dev.BluetoothAddress };
+            bt.ReadyAddresses.Add(dev.BluetoothAddress);
+
+            var fakeUsb = new FakeUsbKeyboardSender();
+            var sendInputCalls = new List<string>();
+            using var vm = new MainViewModel(config, bt, executeMapping: null,
+                loadUsbKeyboard: () => fakeUsb,
+                isAdministrator: () => false)
+            {
+                UsbKeyboardForTest = fakeUsb,
+                SendShortcutClickForTest = shortcut => { sendInputCalls.Add(shortcut); return true; }
+            };
+
+            // Startup notice detects USB/IP custom shortcut even when voice tool is WeChatInput.
+            vm.ShowVoiceShortcutStartupNotice();
+            Assert.True(vm.HasWarningBanner);
+            Assert.Contains("自定义快捷键", vm.WarningBannerMessage);
+            Assert.Equal("以管理员身份重启", vm.WarningBannerActionText);
+
+            vm.DismissWarningBanner();
+            vm.ExecuteButtonAction(dev.BluetoothAddress, RemoteButton.YouTube, dev.Mappings[0].GetConfiguredAction(ButtonTrigger.SingleClick));
+
+            Assert.Empty(fakeUsb.ClickCalls);
+            Assert.Empty(sendInputCalls);
+            Assert.True(vm.HasWarningBanner);
+            Assert.Contains("管理员身份", vm.WarningBannerMessage);
+            Assert.Equal(ActionFeedbackKind.Failure, vm.ActionFeedbackCenter.CurrentPresentation?.Kind);
+            Assert.Contains("管理员身份", vm.ActionFeedbackCenter.CurrentPresentation?.Message);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task UsbIpCustomShortcut_SkipsWhileUsbIpHoldToTalkVoiceSessionIsActive()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"rb-usbip-voice-busy-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new ConfigService(path);
+            config.Update(cfg =>
+            {
+                cfg.InputTool.Tool = TargetInputTool.DoubaoInput;
+                cfg.InputTool.TriggerMode = VoiceTriggerMode.HoldToTalk;
+                cfg.InputTool.Shortcut = "RAlt";
+            });
+
+            var bt = new TestBluetoothManager { IsConnected = true, IsReady = true, ConnectedDeviceAddress = 0x112233445566 };
+            bt.ReadyAddresses.Add(bt.ConnectedDeviceAddress);
+
+            var fakeUsb = new FakeUsbKeyboardSender();
+            using var vm = new MainViewModel(config, bt, executeMapping: null,
+                loadUsbKeyboard: () => fakeUsb,
+                isAdministrator: () => true)
+            {
+                UsbKeyboardForTest = fakeUsb
+            };
+
+            var usbShortcut = new ConfiguredButtonAction
+            {
+                Action = ButtonAction.CustomShortcut,
+                Shortcut = "Ctrl+Alt+O",
+                DeliveryMode = ShortcutDeliveryMode.UsbIpKeyboard
+            };
+
+            bt.RaiseVoiceSessionStarted(bt.ConnectedDeviceAddress);
+            Assert.Equal(["RAlt"], fakeUsb.DownCalls);
+            Assert.Equal(0, fakeUsb.ReleaseCalls);
+
+            // While USB/IP HoldToTalk voice is active, USB/IP custom shortcut must be skipped so it does not release RAlt.
+            vm.ExecuteButtonAction(bt.ConnectedDeviceAddress, RemoteButton.YouTube, usbShortcut);
+            Assert.Empty(fakeUsb.ClickCalls);
+            Assert.Equal(0, fakeUsb.ReleaseCalls);
+            Assert.Equal(ActionFeedbackKind.Failure, vm.ActionFeedbackCenter.CurrentPresentation?.Kind);
+            Assert.Contains("按住语音键", vm.ActionFeedbackCenter.CurrentPresentation?.Message);
+
+            // After voice session ends, the USB/IP custom shortcut dispatches normally.
+            bt.RaiseVoiceSessionEnded(bt.ConnectedDeviceAddress);
+            Assert.Equal(1, fakeUsb.ReleaseCalls);
+
+            vm.ExecuteButtonAction(bt.ConnectedDeviceAddress, RemoteButton.YouTube, usbShortcut);
+            await vm.PendingUsbIpShortcutTaskForTest.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(["Ctrl+Alt+O"], fakeUsb.ClickCalls);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task UsbIpCustomShortcut_SerializesWithUsbIpHoldToTalkVoiceStart()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"rb-usbip-voice-serial-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new ConfigService(path);
+            config.Update(cfg =>
+            {
+                cfg.InputTool.Tool = TargetInputTool.DoubaoInput;
+                cfg.InputTool.TriggerMode = VoiceTriggerMode.HoldToTalk;
+                cfg.InputTool.Shortcut = "RAlt";
+            });
+
+            var bt = new TestBluetoothManager { IsConnected = true, IsReady = true, ConnectedDeviceAddress = 0x112233445566 };
+            bt.ReadyAddresses.Add(bt.ConnectedDeviceAddress);
+
+            using var blockingUsb = new BlockingUsbKeyboardSender();
+            using var vm = new MainViewModel(config, bt, executeMapping: null,
+                loadUsbKeyboard: () => blockingUsb,
+                isAdministrator: () => true,
+                activateUsbKeyboard: _ => true);
+            var driver = Assert.IsType<UsbKeyboardDriverViewModel>(vm.EnvironmentVm.UsbKeyboardDriver);
+            await driver.ActivateForVoiceAsync();
+
+            var usbShortcut = new ConfiguredButtonAction
+            {
+                Action = ButtonAction.CustomShortcut,
+                Shortcut = "Ctrl+Alt+O",
+                DeliveryMode = ShortcutDeliveryMode.UsbIpKeyboard
+            };
+
+            vm.ExecuteButtonAction(bt.ConnectedDeviceAddress, RemoteButton.YouTube, usbShortcut);
+            await blockingUsb.ClickEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Starting USB/IP HoldToTalk voice while SendClick is in flight must wait for SendClick to finish.
+            bt.RaiseVoiceSessionStarted(bt.ConnectedDeviceAddress);
+            Assert.Equal(["click-start:Ctrl+Alt+O"], blockingUsb.SnapshotEvents());
+
+            blockingUsb.AllowClickFinish.Set();
+            await vm.PendingUsbIpShortcutTaskForTest.WaitAsync(TimeSpan.FromSeconds(5));
+            await vm.PendingVoiceShortcutTaskForTest.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(["click-start:Ctrl+Alt+O", "click-end:Ctrl+Alt+O", "down:RAlt"], blockingUsb.SnapshotEvents());
+
+            // Once voice holds RAlt, another USB/IP custom shortcut is skipped until voice ends.
+            vm.ExecuteButtonAction(bt.ConnectedDeviceAddress, RemoteButton.YouTube, usbShortcut);
+            Assert.Equal(ActionFeedbackKind.Failure, vm.ActionFeedbackCenter.CurrentPresentation?.Kind);
+            Assert.Contains("按住语音键", vm.ActionFeedbackCenter.CurrentPresentation?.Message);
+
+            bt.RaiseVoiceSessionEnded(bt.ConnectedDeviceAddress);
+            Assert.Equal(["click-start:Ctrl+Alt+O", "click-end:Ctrl+Alt+O", "down:RAlt", "release"], blockingUsb.SnapshotEvents());
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task UsbIpCustomShortcut_SerializesWithUsbIpClickToToggleVoiceEnd()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"rb-usbip-toggle-end-serial-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new ConfigService(path);
+            config.Update(cfg =>
+            {
+                cfg.InputTool.Tool = TargetInputTool.DoubaoInput;
+                cfg.InputTool.TriggerMode = VoiceTriggerMode.ClickToToggle;
+                cfg.InputTool.Shortcut = "RAlt";
+            });
+
+            var bt = new TestBluetoothManager { IsConnected = true, IsReady = true, ConnectedDeviceAddress = 0x112233445566 };
+            bt.ReadyAddresses.Add(bt.ConnectedDeviceAddress);
+
+            using var blockingUsb = new BlockingUsbKeyboardSender { BlockShortcut = "Ctrl+Alt+O" };
+            using var vm = new MainViewModel(config, bt, executeMapping: null,
+                loadUsbKeyboard: () => blockingUsb,
+                isAdministrator: () => true,
+                activateUsbKeyboard: _ => true);
+            var driver = Assert.IsType<UsbKeyboardDriverViewModel>(vm.EnvironmentVm.UsbKeyboardDriver);
+            await driver.ActivateForVoiceAsync();
+
+            var usbShortcut = new ConfiguredButtonAction
+            {
+                Action = ButtonAction.CustomShortcut,
+                Shortcut = "Ctrl+Alt+O",
+                DeliveryMode = ShortcutDeliveryMode.UsbIpKeyboard
+            };
+
+            bt.RaiseVoiceSessionStarted(bt.ConnectedDeviceAddress);
+            await vm.PendingVoiceShortcutTaskForTest.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(["click-start:RAlt", "click-end:RAlt"], blockingUsb.SnapshotEvents());
+
+            vm.ExecuteButtonAction(bt.ConnectedDeviceAddress, RemoteButton.YouTube, usbShortcut);
+            await blockingUsb.ClickEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Ending ClickToToggle voice while custom shortcut SendClick is in flight must defer without overlapping SendClick calls.
+            bt.RaiseVoiceSessionEnded(bt.ConnectedDeviceAddress);
+            Assert.Equal(["click-start:RAlt", "click-end:RAlt", "click-start:Ctrl+Alt+O"], blockingUsb.SnapshotEvents());
+
+            blockingUsb.AllowClickFinish.Set();
+            await vm.PendingUsbIpShortcutTaskForTest.WaitAsync(TimeSpan.FromSeconds(5));
+            await vm.PendingVoiceEndTaskForTest.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(
+                ["click-start:RAlt", "click-end:RAlt", "click-start:Ctrl+Alt+O", "click-end:Ctrl+Alt+O", "click-start:RAlt", "click-end:RAlt"],
+                blockingUsb.SnapshotEvents());
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task UsbIpCustomShortcut_DroppingRequirementDuringInFlightFailure_DoesNotResurrectWarningBanner()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"rb-usbip-stale-banner-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new ConfigService(path);
+            config.Current.InputTool.Tool = TargetInputTool.WeChatInput;
+            var dev = new RemoteDevice
+            {
+                Id = "g9",
+                Name = "Chromecast Remote",
+                BluetoothAddress = 0x112233445566,
+                ModelType = RemoteModelType.GoogleG9N9N,
+                Mappings =
+                [
+                    new ButtonMapping
+                    {
+                        Button = RemoteButton.YouTube,
+                        SingleClick = new ConfiguredButtonAction
+                        {
+                            Action = ButtonAction.CustomShortcut,
+                            Shortcut = "Ctrl+Alt+O",
+                            DeliveryMode = ShortcutDeliveryMode.UsbIpKeyboard
+                        }
+                    }
+                ]
+            };
+            config.Current.Devices.Add(dev);
+
+            var bt = new TestBluetoothManager { IsConnected = true, IsReady = true, ConnectedDeviceAddress = dev.BluetoothAddress };
+            bt.ReadyAddresses.Add(dev.BluetoothAddress);
+
+            using var blockingUsb = new BlockingUsbKeyboardSender { NextClickResult = false };
+            using var vm = new MainViewModel(config, bt, executeMapping: null,
+                loadUsbKeyboard: () => blockingUsb,
+                isAdministrator: () => true,
+                activateUsbKeyboard: _ => true);
+            var driver = Assert.IsType<UsbKeyboardDriverViewModel>(vm.EnvironmentVm.UsbKeyboardDriver);
+            await driver.ActivateAsync();
+
+            vm.ExecuteButtonAction(dev.BluetoothAddress, RemoteButton.YouTube,
+                dev.Mappings[0].GetConfiguredAction(ButtonTrigger.SingleClick));
+            await blockingUsb.ClickEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Remove the only device using USB/IP while SendClick is in flight.
+            vm.DevicesVm.RemoveDevice(dev);
+            Assert.False(driver.IsRequired);
+            Assert.False(vm.HasWarningBanner);
+
+            blockingUsb.AllowClickFinish.Set();
+            await vm.PendingUsbIpShortcutTaskForTest.WaitAsync(TimeSpan.FromSeconds(5));
+            await driver.PendingOperation;
+
+            Assert.False(vm.HasWarningBanner);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task UsbIpVoiceEnd_AsyncException_IsCaughtWithoutFaultingAndReportsFailure()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"rb-usbip-end-ex-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new ConfigService(path);
+            config.Update(cfg =>
+            {
+                cfg.InputTool.Tool = TargetInputTool.DoubaoInput;
+                cfg.InputTool.TriggerMode = VoiceTriggerMode.ClickToToggle;
+                cfg.InputTool.Shortcut = "RAlt";
+            });
+
+            var bt = new TestBluetoothManager { IsConnected = true, IsReady = true, ConnectedDeviceAddress = 0x112233445566 };
+            bt.ReadyAddresses.Add(bt.ConnectedDeviceAddress);
+
+            using var blockingUsb = new BlockingUsbKeyboardSender { BlockShortcut = "Ctrl+Alt+O" };
+            using var vm = new MainViewModel(config, bt, executeMapping: null,
+                loadUsbKeyboard: () => blockingUsb,
+                isAdministrator: () => true,
+                activateUsbKeyboard: _ => true);
+            var driver = Assert.IsType<UsbKeyboardDriverViewModel>(vm.EnvironmentVm.UsbKeyboardDriver);
+            await driver.ActivateForVoiceAsync();
+
+            var usbShortcut = new ConfiguredButtonAction
+            {
+                Action = ButtonAction.CustomShortcut,
+                Shortcut = "Ctrl+Alt+O",
+                DeliveryMode = ShortcutDeliveryMode.UsbIpKeyboard
+            };
+
+            bt.RaiseVoiceSessionStarted(bt.ConnectedDeviceAddress);
+            await vm.PendingVoiceShortcutTaskForTest.WaitAsync(TimeSpan.FromSeconds(5));
+
+            vm.ExecuteButtonAction(bt.ConnectedDeviceAddress, RemoteButton.YouTube, usbShortcut);
+            await blockingUsb.ClickEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            blockingUsb.ThrowOnClick = key => key == "RAlt" ? new InvalidOperationException("driver IO error") : null;
+            bt.RaiseVoiceSessionEnded(bt.ConnectedDeviceAddress);
+
+            blockingUsb.AllowClickFinish.Set();
+            await vm.PendingUsbIpShortcutTaskForTest.WaitAsync(TimeSpan.FromSeconds(5));
+            await vm.PendingVoiceEndTaskForTest.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(ActionFeedbackKind.Failure, vm.ActionFeedbackCenter.CurrentPresentation?.Kind);
+            Assert.Contains("USB/IP", vm.ActionFeedbackCenter.CurrentPresentation?.Message);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
 }
