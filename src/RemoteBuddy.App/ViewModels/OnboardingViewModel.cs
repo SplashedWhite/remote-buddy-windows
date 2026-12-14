@@ -128,7 +128,7 @@ public partial class OnboardingViewModel : ObservableObject, IDisposable
     public string CompleteSummaryDescription => Mode switch
     {
         WizardMode.DeviceOnly => SelectedDevice != null
-            ? AppLocalization.Format("Onboarding_CompleteDesc_DeviceNamed", SelectedDevice.Name)
+            ? AppLocalization.Format("Onboarding_CompleteDesc_DeviceNamed", CompletionRemoteDisplayName)
             : AppLocalization.Get("Onboarding_CompleteDesc_Device"),
         WizardMode.Integration => AppLocalization.Format(
             "Onboarding_CompleteDesc_Integration",
@@ -137,6 +137,67 @@ public partial class OnboardingViewModel : ObservableObject, IDisposable
             IsHoldToTalk ? HoldShortcutLabel : TapShortcutLabel),
         _ => AppLocalization.Get("Onboarding_CompleteDesc_Full")
     };
+
+    public bool HasCompletionRemote => SelectedDevice != null;
+
+    public string CompletionRemoteAlias => _pendingSelectedDeviceAlias;
+
+    public bool HasCompletionRemoteAlias => !string.IsNullOrEmpty(_pendingSelectedDeviceAlias);
+
+    public string CompletionRemoteDefaultName => SelectedDevice?.DefaultDisplayName ?? string.Empty;
+
+    public string CompletionRemoteDisplayName => SelectedDevice == null
+        ? string.Empty
+        : RemoteDeviceNamePolicy.PreferredDisplayName(_pendingSelectedDeviceAlias, SelectedDevice.Name, SelectedDevice.ModelDisplayName);
+
+    public string EditCompletionRemoteAliasAccessibilityName =>
+        AppLocalization.Format("RemoteAlias_EditForDevice", CompletionRemoteDisplayName);
+
+    public bool UpdateSelectedDeviceAlias(string? rawAlias)
+    {
+        if (SelectedDevice == null) return false;
+        string normalized = RemoteDeviceNamePolicy.NormalizeAlias(rawAlias) ?? string.Empty;
+        if (string.Equals(_pendingSelectedDeviceAlias, normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        _pendingSelectedDeviceAlias = normalized;
+        NotifyCompletionRemoteAliasChanged();
+        if (_connectionStatusState is ConnectionStatusState.Connecting
+            or ConnectionStatusState.ReadyNamed
+            or ConnectionStatusState.NotReadyNamed
+            or ConnectionStatusState.ConnectFailed
+            or ConnectionStatusState.ConnectException)
+        {
+            _connectionStatusDeviceName = CompletionRemoteDisplayName;
+            UpdateConnectionStatusText();
+        }
+        return true;
+    }
+
+    private void NotifyCompletionRemoteAliasChanged()
+    {
+        OnPropertyChanged(nameof(HasCompletionRemote));
+        OnPropertyChanged(nameof(CompletionRemoteAlias));
+        OnPropertyChanged(nameof(HasCompletionRemoteAlias));
+        OnPropertyChanged(nameof(CompletionRemoteDefaultName));
+        OnPropertyChanged(nameof(CompletionRemoteDisplayName));
+        OnPropertyChanged(nameof(EditCompletionRemoteAliasAccessibilityName));
+        OnPropertyChanged(nameof(CompleteSummaryDescription));
+    }
+
+    private string ResolveSavedAlias(RemoteDevice? device)
+    {
+        if (device == null) return string.Empty;
+        if (RemoteDeviceNamePolicy.NormalizeAlias(device.CustomName) is { } own)
+        {
+            return own;
+        }
+
+        var saved = _config.Current.Devices.FirstOrDefault(d => d.MatchesPhysicalDevice(device));
+        return RemoteDeviceNamePolicy.NormalizeAlias(saved?.CustomName) ?? string.Empty;
+    }
 
     private static string GetToolDisplayName(TargetInputTool tool) =>
         VoiceInputToolCatalog.Get(tool).GetCardTitle();
@@ -198,6 +259,7 @@ public partial class OnboardingViewModel : ObservableObject, IDisposable
 
     private ConnectionStatusState _connectionStatusState = ConnectionStatusState.Default;
     private string? _connectionStatusDeviceName;
+    private string _pendingSelectedDeviceAlias = string.Empty;
     private RemoteButton? _lastPressedRemoteButton;
     private bool _voiceDetectedBeforeButtonTest;
     private bool _truncatedActivityDetected;
@@ -210,6 +272,12 @@ public partial class OnboardingViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     private RemoteDevice? _selectedDevice;
+
+    partial void OnSelectedDeviceChanged(RemoteDevice? value)
+    {
+        _pendingSelectedDeviceAlias = ResolveSavedAlias(value);
+        NotifyCompletionRemoteAliasChanged();
+    }
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(SkipOrdinaryButtonTestCommand))]
@@ -587,6 +655,12 @@ public partial class OnboardingViewModel : ObservableObject, IDisposable
             {
                 if (!DiscoveredDevices.Any(d => d.BluetoothAddress == dev.BluetoothAddress))
                 {
+                    if (string.IsNullOrWhiteSpace(dev.CustomName) &&
+                        _config.Current.Devices.FirstOrDefault(d => d.MatchesPhysicalDevice(dev)) is { } saved &&
+                        !string.IsNullOrWhiteSpace(saved.CustomName))
+                    {
+                        dev.CustomName = saved.CustomName;
+                    }
                     DiscoveredDevices.Add(dev);
                 }
             }));
@@ -601,7 +675,10 @@ public partial class OnboardingViewModel : ObservableObject, IDisposable
                     ? (_bt.IsDeviceReady(device.BluetoothAddress) || (connected && (addr == 0 || addr == device.BluetoothAddress)))
                     : connected;
                 IsDeviceConnected = targetReady;
-                SetConnectionStatus(targetReady ? ConnectionStatusState.ReadyNamed : ConnectionStatusState.NotReadyNamed, name);
+                string statusDisplayName = SelectedDevice != null
+                    ? (!string.IsNullOrWhiteSpace(_pendingSelectedDeviceAlias) ? _pendingSelectedDeviceAlias : SelectedDevice.DisplayName)
+                    : name;
+                SetConnectionStatus(targetReady ? ConnectionStatusState.ReadyNamed : ConnectionStatusState.NotReadyNamed, statusDisplayName);
                 if (!targetReady)
                 {
                     HasButtonTested = false;
@@ -747,6 +824,7 @@ public partial class OnboardingViewModel : ObservableObject, IDisposable
             TruncationWarningMessage = AppLocalization.Get("Onboarding_Button_TruncatedWarning");
         foreach (var dev in DiscoveredDevices)
             dev.RefreshLocalization();
+        NotifyCompletionRemoteAliasChanged();
         UpdateStepMetadata();
     }
 
@@ -906,9 +984,10 @@ public partial class OnboardingViewModel : ObservableObject, IDisposable
         int attemptId = Interlocked.Increment(ref _connectAttemptId);
         ValidationError = string.Empty;
         IsDeviceConnected = false;
-        SetConnectionStatus(ConnectionStatusState.Connecting, device.Name);
-        AppLogger.Info($"Wizard connect requested: '{device.Name}' (0x{device.BluetoothAddress:X12})", "OnboardingViewModel");
         SelectedDevice = device;
+        string displayName = CompletionRemoteDisplayName;
+        SetConnectionStatus(ConnectionStatusState.Connecting, displayName);
+        AppLogger.Info($"Wizard connect requested: '{device.Name}' (0x{device.BluetoothAddress:X12})", "OnboardingViewModel");
         if (device.BluetoothAddress != 0) _attemptedDeviceAddresses.Add(device.BluetoothAddress);
         try
         {
@@ -926,21 +1005,24 @@ public partial class OnboardingViewModel : ObservableObject, IDisposable
                 {
                     device.Mappings = RemoteDevice.CreateDefaultMappings(device.ModelType);
                 }
-                SetConnectionStatus(ConnectionStatusState.ReadyNamed, device.Name);
+                NotifyCompletionRemoteAliasChanged();
+                SetConnectionStatus(ConnectionStatusState.ReadyNamed, CompletionRemoteDisplayName);
             }
             else
             {
-                SetConnectionStatus(ConnectionStatusState.ConnectFailed, device.Name);
-                ValidationError = AppLocalization.Format("Onboarding_Status_ConnectError", device.Name);
-                AppLogger.Warn($"Wizard connection failed: {ValidationError}", "OnboardingViewModel");
+                SetConnectionStatus(ConnectionStatusState.ConnectFailed, displayName);
+                ValidationError = AppLocalization.Format("Onboarding_Status_ConnectError", displayName);
+                AppLogger.Warn(
+                    $"Wizard connection failed: name='{device.Name}', addr=0x{device.BluetoothAddress:X12}, state={_connectionStatusState}",
+                    "OnboardingViewModel");
             }
         }
         catch (Exception ex)
         {
             if (attemptId != Volatile.Read(ref _connectAttemptId) || _isDisposed) return;
             AppLogger.Error($"Wizard connection exception for '{device.Name}' (0x{device.BluetoothAddress:X12})", ex, "OnboardingViewModel");
-            SetConnectionStatus(ConnectionStatusState.ConnectException, device.Name);
-            ValidationError = AppLocalization.Format("Onboarding_Status_ConnectExceptionDetail", device.Name, ex.Message);
+            SetConnectionStatus(ConnectionStatusState.ConnectException, displayName);
+            ValidationError = AppLocalization.Format("Onboarding_Status_ConnectExceptionDetail", displayName, ex.Message);
         }
     }
 
@@ -1081,7 +1163,9 @@ public partial class OnboardingViewModel : ObservableObject, IDisposable
                 if (!IsDeviceConnected)
                 {
                     ValidationError = AppLocalization.Get("Onboarding_Err_DeviceNotConnected");
-                    AppLogger.Warn($"DeviceConnect blocked: IsDeviceConnected={IsDeviceConnected}, ManagerReady={_bt.IsReady}, Status={DeviceConnectionStatus}", "OnboardingViewModel");
+                    AppLogger.Warn(
+                        $"DeviceConnect blocked: IsDeviceConnected={IsDeviceConnected}, ManagerReady={_bt.IsReady}, State={_connectionStatusState}, name='{SelectedDevice?.Name ?? "none"}', addr=0x{SelectedDevice?.BluetoothAddress ?? 0:X12}",
+                        "OnboardingViewModel");
                     return;
                 }
                 break;
@@ -1254,7 +1338,12 @@ public partial class OnboardingViewModel : ObservableObject, IDisposable
             }
         }
 
-        if (!_config.TrySaveOnboarding(tool, SelectedDevice, Mode == WizardMode.Full ? true : null, out var savedDevice))
+        if (!_config.TrySaveOnboarding(
+                tool,
+                SelectedDevice,
+                Mode == WizardMode.Full ? true : null,
+                out var savedDevice,
+                customNameOverride: SelectedDevice != null ? _pendingSelectedDeviceAlias : null))
         {
             ValidationError = AppLocalization.Get("Onboarding_Err_SaveFailed");
             return;
