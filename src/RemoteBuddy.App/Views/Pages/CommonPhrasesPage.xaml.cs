@@ -4,6 +4,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using Microsoft.Win32;
+using RemoteBuddy.App.Services;
 using RemoteBuddy.App.ViewModels;
 using RemoteBuddy.Core.Diagnostics;
 using RemoteBuddy.Core.Localization;
@@ -31,6 +32,21 @@ public partial class CommonPhrasesPage : UserControl
         if (DataContext is CommonPhrasesViewModel vm && sender is Button { Tag: string id })
         {
             vm.ChoosePhrase(id);
+        }
+    }
+
+    private void OnDeletePhraseClick(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not CommonPhrasesViewModel { CanDelete: true } vm) return;
+        string? phraseId = vm.SelectedPhraseId;
+        string label = vm.SelectedPhraseLabel;
+        if (ModalConfirmationDialog.ConfirmWarning(
+                this,
+                AppLocalization.Format("CommonPhrases_DeleteConfirmMsg", label),
+                AppLocalization.Get("CommonPhrases_DeleteConfirmTitle")) &&
+            string.Equals(vm.SelectedPhraseId, phraseId, StringComparison.Ordinal))
+        {
+            vm.DeletePhrase();
         }
     }
 

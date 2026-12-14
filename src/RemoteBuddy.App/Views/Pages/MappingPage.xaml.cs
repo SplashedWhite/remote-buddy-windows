@@ -1,12 +1,14 @@
 ﻿// Copyright (C) 2026 Remote Buddy Contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using RemoteBuddy.App.Services;
 using RemoteBuddy.App.ViewModels;
 using RemoteBuddy.Core.Localization;
 using RemoteBuddy.Core.Models;
@@ -229,7 +231,12 @@ public partial class MappingPage : UserControl
 
     private void OnDeleteCustomAppClick(object sender, RoutedEventArgs e)
     {
-        if (_mappingViewModel != null && sender is Button { Tag: string id })
+        if (_mappingViewModel == null || sender is not Button { Tag: string id }) return;
+        var app = _mappingViewModel.CustomApplications.FirstOrDefault(a => string.Equals(a.Id, id, StringComparison.Ordinal));
+        string displayName = app?.DisplayName ?? id;
+        if (ConfirmMappingChange(
+                AppLocalization.Format("Mapping_DeleteCustomAppConfirmMsg", displayName),
+                AppLocalization.Get("Mapping_DeleteCustomAppConfirmTitle")))
         {
             _mappingViewModel.DeleteCustomApplication(id);
         }
@@ -255,24 +262,8 @@ public partial class MappingPage : UserControl
         }
     }
 
-    private bool ConfirmMappingChange(string message, string title)
-    {
-        var owner = Window.GetWindow(this);
-        var mainVm = (owner?.DataContext ?? (Application.Current as App)?.MainViewModel ?? Application.Current?.MainWindow?.DataContext) as MainViewModel;
-        if (mainVm != null) mainVm.IsModalConfirmationOpen = true;
-        MessageBoxResult result;
-        try
-        {
-            result = owner == null
-                ? MessageBox.Show(message, title, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
-                : MessageBox.Show(owner, message, title, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
-        }
-        finally
-        {
-            if (mainVm != null) mainVm.IsModalConfirmationOpen = false;
-        }
-        return result == MessageBoxResult.Yes;
-    }
+    private bool ConfirmMappingChange(string message, string title) =>
+        ModalConfirmationDialog.ConfirmWarning(this, message, title);
 
     private void OnRecordShortcutChecked(object sender, RoutedEventArgs e)
     {

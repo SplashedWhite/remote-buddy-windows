@@ -12,13 +12,20 @@
         ResizeMode="NoResize"
         SizeToContent="WidthAndHeight"
         WindowStartupLocation="CenterScreen">
-    <Border Width="310" CornerRadius="20" Background="{DynamicResource Palette_EE1B1D22}" BorderBrush="{DynamicResource Palette_38FFFFFF}" BorderThickness="1" Padding="14">
+    <Border Width="348" CornerRadius="20" Background="{DynamicResource Palette_EE1B1D22}" BorderBrush="{DynamicResource Palette_38FFFFFF}" BorderThickness="1" Padding="14">
         <StackPanel>
             <!-- Top Hint + Close -->
             <Grid Margin="0,0,0,10">
-                <TextBlock Text="{resources:Loc Overlay_Hint}"
-                           FontSize="12.5" Foreground="{DynamicResource Palette_E6FFFFFF}" TextAlignment="Center" HorizontalAlignment="Center" LineHeight="18"/>
-                <Button Content="✕" Width="26" Height="26" Padding="0" HorizontalAlignment="Right" VerticalAlignment="Top"
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="26"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="26"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="1" Text="{resources:Loc Overlay_Hint}"
+                           FontSize="12.5" Foreground="{DynamicResource Palette_E6FFFFFF}"
+                           TextAlignment="Center" HorizontalAlignment="Center" TextWrapping="Wrap"
+                           Margin="4,0" LineHeight="18"/>
+                <Button Grid.Column="2" Content="✕" Width="26" Height="26" Padding="0" HorizontalAlignment="Right" VerticalAlignment="Top"
                         Background="Transparent" BorderBrush="Transparent" Foreground="{DynamicResource Palette_B3FFFFFF}"
                         Click="OnCloseClick"/>
             </Grid>
@@ -67,7 +74,7 @@
                     <Button x:Name="BtnOk" HorizontalAlignment="Center" VerticalAlignment="Center" Width="92" Height="92" Click="OnButtonClick">
                         <Button.Template>
                             <ControlTemplate TargetType="Button">
-                                <Border CornerRadius="46" Background="{DynamicResource Palette_FF2E323B}" BorderBrush="#66000000" BorderThickness="1">
+                                <Border CornerRadius="46" Background="{DynamicResource Palette_FF2E323B}" BorderBrush="{DynamicResource Palette_66000000}" BorderThickness="1">
                                     <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                 </Border>
                             </ControlTemplate>

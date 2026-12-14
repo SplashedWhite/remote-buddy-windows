@@ -21,6 +21,79 @@ using RemoteBuddy.Platform.Windows.Services;
 
 namespace RemoteBuddy.App.ViewModels;
 
+internal static class ActionFeedbackSyncHelper
+{
+    internal static bool ApplyMode(
+        ActionFeedbackDisplayMode mode,
+        ref bool hideAll,
+        ref bool hideSuccess,
+        ConfigService config,
+        Action<string> notify,
+        Action? preferencesChanged)
+    {
+        if (!Enum.IsDefined(mode)) return false;
+        var current = ActionFeedbackDisplayModeHelper.FromFlags(hideAll, hideSuccess);
+        if (mode == current) return false;
+
+        var (nextHideAll, nextHideSuccess) = ActionFeedbackDisplayModeHelper.ToFlags(mode, hideSuccess);
+        bool changed = false;
+        if (hideAll != nextHideAll)
+        {
+            hideAll = nextHideAll;
+            notify(nameof(SettingsViewModel.HideAllActionFeedback));
+            notify(nameof(SettingsViewModel.IsSuccessActionFeedbackToggleEnabled));
+            changed = true;
+        }
+        if (hideSuccess != nextHideSuccess)
+        {
+            hideSuccess = nextHideSuccess;
+            notify(nameof(SettingsViewModel.HideSuccessActionFeedback));
+            changed = true;
+        }
+
+        if (changed)
+        {
+            notify(nameof(SettingsViewModel.ActionFeedbackMode));
+            bool updatedHideAll = hideAll;
+            bool updatedHideSuccess = hideSuccess;
+            config.Update(cfg =>
+            {
+                cfg.HideAllActionFeedback = updatedHideAll;
+                cfg.HideSuccessActionFeedback = updatedHideSuccess;
+            });
+            preferencesChanged?.Invoke();
+        }
+
+        return changed;
+    }
+
+    internal static void SyncFromConfig(
+        ref bool hideAll,
+        ref bool hideSuccess,
+        ConfigService config,
+        Action<string> notify)
+    {
+        bool changed = false;
+        if (hideAll != config.Current.HideAllActionFeedback)
+        {
+            hideAll = config.Current.HideAllActionFeedback;
+            notify(nameof(SettingsViewModel.HideAllActionFeedback));
+            notify(nameof(SettingsViewModel.IsSuccessActionFeedbackToggleEnabled));
+            changed = true;
+        }
+        if (hideSuccess != config.Current.HideSuccessActionFeedback)
+        {
+            hideSuccess = config.Current.HideSuccessActionFeedback;
+            notify(nameof(SettingsViewModel.HideSuccessActionFeedback));
+            changed = true;
+        }
+        if (changed)
+        {
+            notify(nameof(SettingsViewModel.ActionFeedbackMode));
+        }
+    }
+}
+
 public partial class DevicesViewModel : ObservableObject, IDisposable
 {
     private readonly ConfigService _config;
@@ -469,12 +542,10 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
         }
         else
         {
-            var result = System.Windows.MessageBox.Show(
+            confirmed = ModalConfirmationDialog.ConfirmWarning(
+                null,
                 AppLocalization.Format("Devices_RemoveConfirm_Message", device.DisplayName),
-                AppLocalization.Get("Devices_RemoveConfirm_Title"),
-                System.Windows.MessageBoxButton.YesNo,
-                System.Windows.MessageBoxImage.Question);
-            confirmed = result == System.Windows.MessageBoxResult.Yes;
+                AppLocalization.Get("Devices_RemoveConfirm_Title"));
         }
 
         if (!confirmed) return;
@@ -1146,6 +1217,7 @@ public partial class SettingsViewModel : ObservableObject
             if (SetProperty(ref _hideAllActionFeedback, value))
             {
                 OnPropertyChanged(nameof(IsSuccessActionFeedbackToggleEnabled));
+                OnPropertyChanged(nameof(ActionFeedbackMode));
                 _config.Update(cfg => cfg.HideAllActionFeedback = value);
                 PreferencesChanged?.Invoke();
             }
@@ -1160,6 +1232,7 @@ public partial class SettingsViewModel : ObservableObject
         {
             if (SetProperty(ref _hideSuccessActionFeedback, value))
             {
+                OnPropertyChanged(nameof(ActionFeedbackMode));
                 _config.Update(cfg => cfg.HideSuccessActionFeedback = value);
                 PreferencesChanged?.Invoke();
             }
@@ -1167,6 +1240,12 @@ public partial class SettingsViewModel : ObservableObject
     }
 
     public bool IsSuccessActionFeedbackToggleEnabled => !HideAllActionFeedback;
+
+    public ActionFeedbackDisplayMode ActionFeedbackMode
+    {
+        get => ActionFeedbackDisplayModeHelper.FromFlags(_hideAllActionFeedback, _hideSuccessActionFeedback);
+        set => ActionFeedbackSyncHelper.ApplyMode(value, ref _hideAllActionFeedback, ref _hideSuccessActionFeedback, _config, OnPropertyChanged, PreferencesChanged);
+    }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(AppVersionDisplay))]
@@ -1205,11 +1284,7 @@ public partial class SettingsViewModel : ObservableObject
         SetProperty(ref _launchAtStartup, launch, nameof(LaunchAtStartup));
         SetProperty(ref _minimizeToTrayOnClose, _config.Current.MinimizeToTrayOnClose, nameof(MinimizeToTrayOnClose));
         SetProperty(ref _diagnosticLoggingEnabled, _config.Current.DiagnosticLoggingEnabled, nameof(DiagnosticLoggingEnabled));
-        if (SetProperty(ref _hideAllActionFeedback, _config.Current.HideAllActionFeedback, nameof(HideAllActionFeedback)))
-        {
-            OnPropertyChanged(nameof(IsSuccessActionFeedbackToggleEnabled));
-        }
-        SetProperty(ref _hideSuccessActionFeedback, _config.Current.HideSuccessActionFeedback, nameof(HideSuccessActionFeedback));
+        ActionFeedbackSyncHelper.SyncFromConfig(ref _hideAllActionFeedback, ref _hideSuccessActionFeedback, _config, OnPropertyChanged);
     }
 
     [RelayCommand]
@@ -1326,6 +1401,7 @@ public partial class GeneralViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _hideAllActionFeedback, value))
             {
                 OnPropertyChanged(nameof(IsSuccessActionFeedbackToggleEnabled));
+                OnPropertyChanged(nameof(ActionFeedbackMode));
                 _config.Update(cfg => cfg.HideAllActionFeedback = value);
                 PreferencesChanged?.Invoke();
             }
@@ -1340,6 +1416,7 @@ public partial class GeneralViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref _hideSuccessActionFeedback, value))
             {
+                OnPropertyChanged(nameof(ActionFeedbackMode));
                 _config.Update(cfg => cfg.HideSuccessActionFeedback = value);
                 PreferencesChanged?.Invoke();
             }
@@ -1347,6 +1424,12 @@ public partial class GeneralViewModel : ObservableObject, IDisposable
     }
 
     public bool IsSuccessActionFeedbackToggleEnabled => !HideAllActionFeedback;
+
+    public ActionFeedbackDisplayMode ActionFeedbackMode
+    {
+        get => ActionFeedbackDisplayModeHelper.FromFlags(_hideAllActionFeedback, _hideSuccessActionFeedback);
+        set => ActionFeedbackSyncHelper.ApplyMode(value, ref _hideAllActionFeedback, ref _hideSuccessActionFeedback, _config, OnPropertyChanged, PreferencesChanged);
+    }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(PermissionsReady))]
@@ -1696,11 +1779,7 @@ public partial class GeneralViewModel : ObservableObject, IDisposable
         bool launch = StartupService.IsLaunchAtStartupEnabled();
         SetProperty(ref _launchAtStartup, launch, nameof(LaunchAtStartup));
         SetProperty(ref _minimizeToTrayOnClose, _config.Current.MinimizeToTrayOnClose, nameof(MinimizeToTrayOnClose));
-        if (SetProperty(ref _hideAllActionFeedback, _config.Current.HideAllActionFeedback, nameof(HideAllActionFeedback)))
-        {
-            OnPropertyChanged(nameof(IsSuccessActionFeedbackToggleEnabled));
-        }
-        SetProperty(ref _hideSuccessActionFeedback, _config.Current.HideSuccessActionFeedback, nameof(HideSuccessActionFeedback));
+        ActionFeedbackSyncHelper.SyncFromConfig(ref _hideAllActionFeedback, ref _hideSuccessActionFeedback, _config, OnPropertyChanged);
         OnPropertyChanged(nameof(AppLanguage));
     }
 

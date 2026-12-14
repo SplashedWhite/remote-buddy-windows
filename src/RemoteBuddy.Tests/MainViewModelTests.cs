@@ -3207,6 +3207,104 @@ public class MainViewModelTests
         }
     }
 
+    [Theory]
+    [InlineData("CommonPhrases")]
+    [InlineData("Devices")]
+    [InlineData("Mapping")]
+    public void ModalConfirmationOpen_SuppressesMappedButtonsAcrossPagesAndResumesCleanly(string pageName)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"modal-suppress-{pageName}-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new ConfigService(path);
+            var xiaomi = new RemoteDevice
+            {
+                Id = "xiaomi_rc003",
+                BluetoothAddress = 0xC05D39F86E0C,
+                Name = "MI RC",
+                ModelType = RemoteModelType.XiaomiRC003,
+                Mappings = RemoteDevice.CreateDefaultMappings(RemoteModelType.XiaomiRC003)
+            };
+            config.Current.Devices.Add(xiaomi);
+            config.Current.SelectedDeviceId = xiaomi.Id;
+
+            var bt = new TestBluetoothManager();
+            bt.ReadyAddresses.Add(xiaomi.BluetoothAddress);
+
+            var executed = new List<ButtonAction>();
+            using var vm = new MainViewModel(config, bt, action => executed.Add(action.Action));
+            vm.IsMainWindowActive = false;
+            vm.Navigate(pageName);
+            vm.IsModalConfirmationOpen = true;
+
+            vm.HandleDeviceButton(xiaomi.BluetoothAddress, RemoteButton.Home, true);
+            vm.HandleDeviceButton(xiaomi.BluetoothAddress, RemoteButton.Home, false);
+            Assert.Empty(executed);
+
+            vm.IsModalConfirmationOpen = false;
+            vm.HandleDeviceButton(xiaomi.BluetoothAddress, RemoteButton.Home, true);
+            vm.HandleDeviceButton(xiaomi.BluetoothAddress, RemoteButton.Home, false);
+            Assert.Equal([ButtonAction.TaskView], executed);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void ModalConfirmationOpen_ReleasesHeldDirectPassthroughKeyImmediately()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"modal-release-passthrough-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new ConfigService(path);
+            using var bluetooth = new TestBluetoothManager();
+            const ulong address = 0x112233445566;
+            bluetooth.ReadyAddresses.Add(address);
+            config.Current.Devices.Add(new RemoteDevice
+            {
+                Id = "g9",
+                BluetoothAddress = address,
+                Name = "Chromecast Remote",
+                ModelType = RemoteModelType.GoogleG9N9N,
+                Mappings = [new ButtonMapping
+                {
+                    Button = RemoteButton.Right,
+                    SingleClick = new ConfiguredButtonAction { Action = ButtonAction.DirectPassthrough }
+                }]
+            });
+
+            var clock = new ControlledClock();
+            var events = new List<(ushort Vk, bool IsKeyUp, bool IsAutorepeat)>();
+            using var vm = new MainViewModel(config, bluetooth)
+            {
+                SendDirectPassthroughKeyForTest = (vk, up, repeat) => { events.Add((vk, up, repeat)); return true; },
+                ScheduleDirectPassthroughTimerForTest = clock.Schedule,
+                DirectPassthroughRepeatTimingForTest = () => new DirectPassthroughRepeatTiming(500, 100),
+                CaptureForegroundApplicationForTest = () => new ForegroundApplication(99999, @"C:\Apps\browser.exe", null, (nint)1)
+            };
+
+            vm.Navigate("CommonPhrases");
+            vm.HandleDeviceButton(address, RemoteButton.Right, true);
+            Assert.Single(events);
+            Assert.False(events[0].IsKeyUp);
+
+            vm.IsModalConfirmationOpen = true;
+
+            Assert.Equal(2, events.Count);
+            Assert.True(events[1].IsKeyUp);
+            Assert.Equal(events[0].Vk, events[1].Vk);
+
+            vm.HandleDeviceButton(address, RemoteButton.Right, false);
+            Assert.Equal(2, events.Count);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
     [Fact]
     public void GeneralPageActiveForeground_XiaomiHomePress_ExecutesMappedShortcut()
     {
@@ -4242,6 +4340,41 @@ public class MainViewModelTests
             Assert.Null(vm.ActionFeedbackCenter.CurrentPresentation);
             Assert.Contains("管理员权限", onboarding.ValidationError);
             Assert.Contains("管理员权限", vm.WarningBannerMessage);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void ActionFeedbackMode_SyncsBetweenGeneralSettingsAndConfig()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"feedback-mode-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new ConfigService(path);
+            var bt = new TestBluetoothManager();
+            using var vm = new MainViewModel(config, bt);
+
+            Assert.Equal(ActionFeedbackDisplayMode.HideSuccess, vm.GeneralVm.ActionFeedbackMode);
+            Assert.Equal(ActionFeedbackDisplayMode.HideSuccess, vm.SettingsVm.ActionFeedbackMode);
+
+            vm.GeneralVm.ActionFeedbackMode = ActionFeedbackDisplayMode.All;
+            Assert.False(config.Current.HideAllActionFeedback);
+            Assert.False(config.Current.HideSuccessActionFeedback);
+            Assert.Equal(ActionFeedbackDisplayMode.All, vm.SettingsVm.ActionFeedbackMode);
+
+            vm.SettingsVm.ActionFeedbackMode = ActionFeedbackDisplayMode.Off;
+            Assert.True(config.Current.HideAllActionFeedback);
+            Assert.False(vm.GeneralVm.IsSuccessActionFeedbackToggleEnabled);
+            Assert.Equal(ActionFeedbackDisplayMode.Off, vm.GeneralVm.ActionFeedbackMode);
+
+            vm.GeneralVm.ActionFeedbackMode = ActionFeedbackDisplayMode.HideSuccess;
+            Assert.False(config.Current.HideAllActionFeedback);
+            Assert.True(config.Current.HideSuccessActionFeedback);
+            Assert.True(vm.SettingsVm.IsSuccessActionFeedbackToggleEnabled);
+            Assert.Equal(ActionFeedbackDisplayMode.HideSuccess, vm.SettingsVm.ActionFeedbackMode);
         }
         finally
         {
