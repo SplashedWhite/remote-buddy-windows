@@ -597,10 +597,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         CommonPhrasesVm = new CommonPhrasesViewModel(_commonPhraseStore, () => MappingVm.SelectedDevice?.ModelType, () => Navigate("Mapping"));
         DevicesVm.DevicesChanged += OnDevicesChanged;
         MappingVm.UsbKeyboardRequirementChanged += UpdateUsbKeyboardRequirement;
-        IntegrationsVm = new IntegrationsViewModel(_configService, mode => RequestOpenWizard?.Invoke(mode));
         _usbKeyboardDriver = new UsbKeyboardDriverViewModel(
             () => IsAdministratorForTest(), FinishUsbKeyboardVoiceSession, loadUsbKeyboard,
             activateUsbKeyboard, restartAsAdministrator: RestartAsAdministrator);
+        IntegrationsVm = new IntegrationsViewModel(
+            _configService,
+            mode => RequestOpenWizard?.Invoke(mode),
+            getUsbKeyboardDriver: () => _usbKeyboardDriver,
+            navigate: Navigate);
         EnvironmentVm = new EnvironmentViewModel(
             () => IsAdministratorForTest(),
             () => IsBthPortConfiguredForTest?.Invoke() ?? BthPortRegistryHelper.IsConfigured(),
@@ -3694,6 +3698,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         ResetVoiceShortcutToPrimary();
         ReleaseHeldVoiceShortcut();
         CloseCommonPhraseOverlay();
+        IntegrationsVm.Dispose();
         _usbKeyboardDriver.Dispose();
         _voiceKeyGuard.Dispose();
         ClearObservedButtonSources();

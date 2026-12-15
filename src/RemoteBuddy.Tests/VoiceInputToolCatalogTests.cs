@@ -62,6 +62,12 @@ public class VoiceInputToolCatalogTests
             Assert.Equal(tool, def.Tool);
             Assert.True(NativeInputSender.TryParseShortcut(def.DefaultShortcut, out _, out _),
                 $"DefaultShortcut '{def.DefaultShortcut}' for {tool} must be parseable.");
+            foreach (var mode in def.SupportedTriggerModes)
+            {
+                string modeDefault = def.GetDefaultShortcut(mode);
+                Assert.True(NativeInputSender.TryParseShortcut(modeDefault, out _, out _),
+                    $"Mode default shortcut '{modeDefault}' for {tool}/{mode} must be parseable.");
+            }
         }
 
         Assert.True(InputToolConfig.UsesUsbIp(TargetInputTool.DoubaoInput));
@@ -76,6 +82,14 @@ public class VoiceInputToolCatalogTests
         Assert.Equal(VoiceTriggerMode.ClickToToggle, VoiceInputToolCatalog.Get(TargetInputTool.WindowsDictation).DefaultTriggerMode);
         Assert.Equal(VoiceTriggerMode.HoldToTalk, VoiceInputToolCatalog.Get(TargetInputTool.WeChatInput).DefaultTriggerMode);
         Assert.Equal(VoiceTriggerMode.HoldToTalk, VoiceInputToolCatalog.Get(TargetInputTool.WisprFlow).DefaultTriggerMode);
+
+        Assert.Equal([VoiceTriggerMode.HoldToTalk, VoiceTriggerMode.ClickToToggle], VoiceInputToolCatalog.Get(TargetInputTool.DoubaoInput).SupportedTriggerModes);
+        Assert.Equal([VoiceTriggerMode.HoldToTalk], VoiceInputToolCatalog.Get(TargetInputTool.WeChatInput).SupportedTriggerModes);
+        Assert.Equal([VoiceTriggerMode.ClickToToggle], VoiceInputToolCatalog.Get(TargetInputTool.Typeless).SupportedTriggerModes);
+        Assert.Equal([VoiceTriggerMode.ClickToToggle], VoiceInputToolCatalog.Get(TargetInputTool.WindowsDictation).SupportedTriggerModes);
+        Assert.False(VoiceInputToolCatalog.Get(TargetInputTool.WeChatInput).SupportsBothTriggerModes);
+        Assert.True(VoiceInputToolCatalog.Get(TargetInputTool.DoubaoInput).SupportsBothTriggerModes);
+        Assert.False(VoiceInputToolCatalog.Get(TargetInputTool.Typeless).SupportsBothTriggerModes);
     }
 
     [Fact]
@@ -93,6 +107,7 @@ public class VoiceInputToolCatalogTests
                     Assert.False(string.IsNullOrWhiteSpace(def.GetCardTitle()));
                     Assert.False(string.IsNullOrWhiteSpace(def.GetPresetButtonLabel()));
                     Assert.False(string.IsNullOrWhiteSpace(def.GetCardDescription()));
+                    Assert.False(string.IsNullOrWhiteSpace(def.GetCardSummary()));
                     foreach (var mode in def.SupportedTriggerModes)
                     {
                         string instructions = def.FormatSetupInstructions(mode);
@@ -116,7 +131,7 @@ public class VoiceInputToolCatalogTests
             var config = new ConfigService(path);
             config.Update(cfg => cfg.InputTool.Tool = TargetInputTool.DoubaoInput);
 
-            var integrationsVm = new IntegrationsViewModel(config);
+            using var integrationsVm = new IntegrationsViewModel(config);
             Assert.Equal(VoiceInputToolCatalog.All.Count(d => !d.IsFullWidthCard), integrationsVm.StandardToolCards.Count);
             Assert.Equal(VoiceInputToolCatalog.All.Count(d => d.IsFullWidthCard), integrationsVm.FullWidthToolCards.Count);
             Assert.Single(integrationsVm.StandardToolCards.Concat(integrationsVm.FullWidthToolCards), c => c.IsSelected);
@@ -137,6 +152,228 @@ public class VoiceInputToolCatalogTests
         {
             if (File.Exists(path)) File.Delete(path);
             if (File.Exists(path + ".bak")) File.Delete(path + ".bak");
+        }
+    }
+
+    [Fact]
+    public void OnboardingViewModel_BlocksIncompatibleTriggerModeForTypeless_AndDoubaoSwitchesStepsByMode()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"vib-tool-compat-{Guid.NewGuid():N}.json");
+        string previousLanguage = AppLocalization.LanguageSetting;
+        try
+        {
+            AppLocalization.SetLanguage(AppLocalization.ChineseCode);
+            var config = new ConfigService(path);
+            config.Update(cfg =>
+            {
+                cfg.InputTool.Tool = TargetInputTool.Typeless;
+                cfg.InputTool.TriggerMode = VoiceTriggerMode.HoldToTalk;
+                cfg.InputTool.Shortcut = "Ctrl+Alt+V";
+            });
+
+            using var wizard = new OnboardingViewModel(config, new StubBluetoothManager(), WizardMode.Integration);
+            Assert.True(wizard.IsTriggerModeIncompatible);
+            Assert.False(wizard.CanChangeTriggerMode);
+            Assert.False(wizard.ShowFixedTriggerModeInfo);
+
+            wizard.NextStep();
+            Assert.Equal(WizardStep.ImeConfig, wizard.CurrentWizardStep);
+            Assert.False(string.IsNullOrWhiteSpace(wizard.ValidationError));
+
+            wizard.FixIncompatibleTriggerMode();
+            Assert.Equal(VoiceTriggerMode.ClickToToggle, wizard.TriggerMode);
+            Assert.False(wizard.IsTriggerModeIncompatible);
+            Assert.True(wizard.ShowFixedTriggerModeInfo);
+            Assert.Equal(4, wizard.SetupStepItems.Count);
+            Assert.Equal("Ctrl+Alt+V", wizard.SetupStepItems[1].HighlightBadge);
+
+            // Doubao supports both Hold (RAlt) and Hands-Free (RAlt+Space) with mode-specific guidance.
+            wizard.ApplyPreset(nameof(TargetInputTool.DoubaoInput));
+            Assert.True(wizard.CanChangeTriggerMode);
+            Assert.Equal(VoiceTriggerMode.HoldToTalk, wizard.TriggerMode);
+            Assert.Equal("RAlt", wizard.ShortcutText);
+            Assert.Contains("长按模式", wizard.SetupStepItems[0].Body);
+
+            wizard.IsClickToToggle = true;
+            Assert.False(wizard.IsTriggerModeIncompatible);
+            Assert.Equal("RAlt+Space", wizard.ShortcutText);
+            Assert.Contains("免按模式", wizard.SetupStepItems[0].Body);
+
+            wizard.IsClickToToggle = false;
+            Assert.Equal(VoiceTriggerMode.HoldToTalk, wizard.TriggerMode);
+            Assert.Equal("RAlt", wizard.ShortcutText);
+            Assert.Contains("长按模式", wizard.SetupStepItems[0].Body);
+
+            // Custom user shortcut must be preserved across trigger mode toggles.
+            wizard.ShortcutText = "F2";
+            wizard.IsClickToToggle = true;
+            Assert.Equal("F2", wizard.ShortcutText);
+            wizard.IsClickToToggle = false;
+            Assert.Equal("F2", wizard.ShortcutText);
+
+            // WeChat locks trigger mode to HoldToTalk so users aren't offered tap mode.
+            wizard.ApplyPreset(nameof(TargetInputTool.WeChatInput));
+            Assert.Equal(VoiceTriggerMode.HoldToTalk, wizard.TriggerMode);
+            Assert.False(wizard.CanChangeTriggerMode);
+            Assert.True(wizard.ShowFixedTriggerModeInfo);
+
+            wizard.ApplyPreset(nameof(TargetInputTool.DoubaoInput));
+            wizard.IsClickToToggle = true;
+            wizard.NextStep();
+            Assert.Equal(WizardStep.TranscriptionVerify, wizard.CurrentWizardStep);
+        }
+        finally
+        {
+            AppLocalization.SetLanguage(previousLanguage);
+            if (File.Exists(path)) File.Delete(path);
+            if (File.Exists(path + ".bak")) File.Delete(path + ".bak");
+        }
+    }
+
+    [Fact]
+    public void IntegrationsViewModel_ExposesCardMetadata_AndConflictWarning()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"vib-int-cards-{Guid.NewGuid():N}.json");
+        string previousLanguage = AppLocalization.LanguageSetting;
+        try
+        {
+            AppLocalization.SetLanguage(AppLocalization.ChineseCode);
+            var config = new ConfigService(path);
+            config.Update(cfg =>
+            {
+                cfg.InputTool.Tool = TargetInputTool.Typeless;
+                cfg.InputTool.TriggerMode = VoiceTriggerMode.HoldToTalk;
+                cfg.InputTool.Shortcut = "Ctrl+Alt+V";
+            });
+
+            WizardMode? openedMode = null;
+            using var vm = new IntegrationsViewModel(
+                config,
+                openWizard: mode => openedMode = mode);
+
+            Assert.True(vm.HasModeCompatibilityWarning);
+            Assert.Contains("点按快捷键切换", vm.ModeCompatibilityWarningText);
+            Assert.False(vm.UsesUsbKeyboard);
+            Assert.False(string.IsNullOrWhiteSpace(vm.TransportSummaryText));
+
+            var doubaoCard = vm.StandardToolCards.Single(c => c.Tool == TargetInputTool.DoubaoInput);
+            Assert.False(doubaoCard.IsSelected);
+            Assert.True(doubaoCard.RequiresUsbKeyboard);
+            Assert.Contains("RAlt", doubaoCard.DefaultShortcutBadge);
+            Assert.False(string.IsNullOrWhiteSpace(doubaoCard.Summary));
+
+            var typelessCard = vm.StandardToolCards.Single(c => c.Tool == TargetInputTool.Typeless);
+            Assert.True(typelessCard.IsSelected);
+            Assert.False(typelessCard.RequiresUsbKeyboard);
+
+            vm.RunWizardCommand.Execute(null);
+            Assert.Equal(WizardMode.Integration, openedMode);
+        }
+        finally
+        {
+            AppLocalization.SetLanguage(previousLanguage);
+            if (File.Exists(path)) File.Delete(path);
+            if (File.Exists(path + ".bak")) File.Delete(path + ".bak");
+        }
+    }
+
+    [Fact]
+    public async Task IntegrationsViewModel_NavigatesToPermissions_AndReactsToUsbDriverStateChanges()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"vib-int-usb-{Guid.NewGuid():N}.json");
+        string previousLanguage = AppLocalization.LanguageSetting;
+        try
+        {
+            AppLocalization.SetLanguage(AppLocalization.ChineseCode);
+            var config = new ConfigService(path);
+            config.Update(cfg => cfg.InputTool.Tool = TargetInputTool.DoubaoInput);
+
+            string? navigatedPage = null;
+            using var nonAdminDriver = new UsbKeyboardDriverViewModel(() => false, () => { }) { IsRequired = true };
+            using var nonAdminVm = new IntegrationsViewModel(
+                config,
+                getUsbKeyboardDriver: () => nonAdminDriver,
+                navigate: page => navigatedPage = page);
+
+            nonAdminVm.OpenPermissionsCommand.Execute(null);
+            Assert.Equal("Permissions", navigatedPage);
+            Assert.True(nonAdminVm.ShowUsbKeyboardWarning);
+            Assert.Contains("需管理员权限", nonAdminVm.TransportSummaryText);
+
+            var keyboard = new StubUsbKeyboardSender();
+            int loads = 0;
+            using var adminDriver = new UsbKeyboardDriverViewModel(
+                () => true,
+                () => { },
+                () => ++loads == 1 ? null : keyboard,
+                sender => ((StubUsbKeyboardSender)sender).Activate());
+
+            using var adminVm = new IntegrationsViewModel(
+                config,
+                getUsbKeyboardDriver: () => adminDriver);
+
+            var changedProperties = new List<string>();
+            adminVm.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName != null) changedProperties.Add(args.PropertyName);
+            };
+
+            adminDriver.IsRequired = true;
+            await adminDriver.PendingOperation;
+            Assert.True(adminVm.ShowUsbKeyboardWarning);
+            Assert.Contains("需要注意", adminVm.TransportSummaryText);
+            Assert.Contains(nameof(IntegrationsViewModel.TransportSummaryText), changedProperties);
+            Assert.Contains(nameof(IntegrationsViewModel.ShowUsbKeyboardWarning), changedProperties);
+            Assert.Contains(nameof(IntegrationsViewModel.UsbKeyboardStatusSummary), changedProperties);
+
+            await adminDriver.ActivateForVoiceAsync();
+            Assert.False(adminVm.ShowUsbKeyboardWarning);
+            Assert.Contains("已就绪", adminVm.TransportSummaryText);
+        }
+        finally
+        {
+            AppLocalization.SetLanguage(previousLanguage);
+            if (File.Exists(path)) File.Delete(path);
+            if (File.Exists(path + ".bak")) File.Delete(path + ".bak");
+        }
+    }
+
+    private sealed class StubUsbKeyboardSender : IUsbKeyboardSender
+    {
+        public bool IsReady { get; private set; }
+        public bool Activate() => IsReady = true;
+        public bool SendDown(string shortcut) => throw new NotSupportedException();
+        public bool Release() => throw new NotSupportedException();
+        public bool SendClick(string shortcut) => throw new NotSupportedException();
+        public void Dispose() => IsReady = false;
+    }
+
+    [Fact]
+    public void WeChatInputTool_BuildSetupSteps_MatchesWeChatSettingsUiAndUsesHoldToTalk()
+    {
+        string previousLanguage = AppLocalization.LanguageSetting;
+        try
+        {
+            var tool = VoiceInputToolCatalog.Get(TargetInputTool.WeChatInput);
+
+            AppLocalization.SetLanguage(AppLocalization.ChineseCode);
+            var zhSteps = tool.BuildSetupSteps(VoiceTriggerMode.HoldToTalk);
+            Assert.Contains("按住说话", zhSteps.ModeInstruction);
+            Assert.Contains("启动语音输入", zhSteps.ModeInstruction);
+            Assert.Contains("按住说话", zhSteps.ShortcutInstruction);
+            Assert.Contains("快捷键全局生效", zhSteps.GlobalInstruction);
+            Assert.Contains("语音输入 → 麦克风", zhSteps.MicrophoneInstruction);
+            Assert.Contains("自动检测", zhSteps.MicrophoneInstruction);
+
+            AppLocalization.SetLanguage(AppLocalization.EnglishCode);
+            var enSteps = tool.BuildSetupSteps(VoiceTriggerMode.HoldToTalk);
+            Assert.Contains("Hold to Talk", enSteps.ModeInstruction);
+            Assert.Contains("Global Shortcut", enSteps.GlobalInstruction);
+            Assert.Contains("Auto Detect", enSteps.MicrophoneInstruction);
+        }
+        finally
+        {
+            AppLocalization.SetLanguage(previousLanguage);
         }
     }
 }

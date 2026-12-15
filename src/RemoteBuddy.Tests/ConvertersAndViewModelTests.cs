@@ -7,6 +7,7 @@ using RemoteBuddy.App.Converters;
 using RemoteBuddy.App.ViewModels;
 using RemoteBuddy.Core.Bluetooth;
 using RemoteBuddy.Core.Config;
+using RemoteBuddy.Core.Localization;
 using RemoteBuddy.Core.Models;
 using RemoteBuddy.Platform.Windows.Audio;
 using RemoteBuddy.Platform.Windows.Input;
@@ -1442,6 +1443,52 @@ public class ConvertersAndViewModelTests
         }
         finally
         {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Step7LiveChecklist_TracksShortcutAudioTranscriptAndTroubleshootHint()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"rb-step7-check-{Guid.NewGuid():N}.json");
+        string previousLanguage = AppLocalization.LanguageSetting;
+        try
+        {
+            AppLocalization.SetLanguage(AppLocalization.ChineseCode);
+            var config = new ConfigService(path);
+            var bt = new DummyBluetoothManager();
+            using var vm = new OnboardingViewModel(config, bt, WizardMode.Integration);
+
+            vm.ApplyPreset("DoubaoInput");
+            vm.NextStep();
+            Assert.Equal(WizardStep.TranscriptionVerify, vm.CurrentWizardStep);
+            Assert.Contains("RAlt · 长按快捷键", vm.VerificationConfigSummary);
+            Assert.False(vm.IsShortcutCheckPassed);
+            Assert.False(vm.IsAudioCheckPassed);
+            Assert.False(vm.IsTranscriptCheckPassed);
+            Assert.False(vm.ShowNoTranscriptTroubleshootHint);
+
+            // Shortcut + Audio arrive, session ends with no text -> troubleshoot hint turns on
+            bt.RaiseVoiceSessionStarted();
+            vm.RecordVoiceShortcutDispatch(true);
+            Assert.True(vm.IsShortcutCheckPassed);
+            bt.RaiseAudioLevel(0.5f);
+            Assert.True(vm.IsAudioCheckPassed);
+            bt.RaiseVoiceSessionEnded();
+
+            Assert.True(vm.IsShortcutCheckPassed);
+            Assert.True(vm.IsAudioCheckPassed);
+            Assert.False(vm.IsTranscriptCheckPassed);
+            Assert.True(vm.ShowNoTranscriptTroubleshootHint);
+
+            // Typing verified transcript clears troubleshoot hint and checks third item
+            vm.TranscriptionTestText = "测试转写成功";
+            Assert.True(vm.IsTranscriptCheckPassed);
+            Assert.False(vm.ShowNoTranscriptTroubleshootHint);
+        }
+        finally
+        {
+            AppLocalization.SetLanguage(previousLanguage);
             if (File.Exists(path)) File.Delete(path);
         }
     }
