@@ -99,6 +99,7 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
     private readonly ConfigService _config;
     private readonly IBluetoothManager _bt;
     private readonly Action<WizardMode>? _openWizard;
+    private readonly Action? _openNewRemoteProbe;
     private readonly Action<RemoteDevice> _onDeviceDiscovered;
     private readonly Action<ulong, bool, string> _onConnectionChanged;
     private readonly object _gainSaveLock = new();
@@ -126,12 +127,18 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
     public event Action? DevicesChanged;
 
     public bool HasDevices => DiscoveredDevices.Count > 0;
+    public bool CanOpenNewRemoteProbe => _openNewRemoteProbe != null;
 
-    public DevicesViewModel(ConfigService config, IBluetoothManager bt, Action<WizardMode>? openWizard = null)
+    public DevicesViewModel(
+        ConfigService config,
+        IBluetoothManager bt,
+        Action<WizardMode>? openWizard = null,
+        Action? openNewRemoteProbe = null)
     {
         _config = config;
         _bt = bt;
         _openWizard = openWizard;
+        _openNewRemoteProbe = openNewRemoteProbe;
 
         foreach (var dev in _config.Current.Devices)
         {
@@ -436,6 +443,12 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    public void OpenNewRemoteProbe()
+    {
+        _openNewRemoteProbe?.Invoke();
+    }
+
+    [RelayCommand]
     public void OpenDeviceGuide() => OpenUrlAction(AppLinks.DevicesFaqUrl);
 
     [RelayCommand]
@@ -633,6 +646,8 @@ public sealed class IntegrationToolCardViewModel
     public string Description { get; init; } = string.Empty;
     public bool IsSelected { get; init; }
     public bool IsFullWidth { get; init; }
+
+    public override string ToString() => Title;
 }
 
 public partial class IntegrationsViewModel : ObservableObject
@@ -713,6 +728,7 @@ public partial class EnvironmentViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(DriverStatusBadgeBgColor))]
     [NotifyPropertyChangedFor(nameof(DriverStatusBadgeBorderColor))]
     [NotifyPropertyChangedFor(nameof(CanInstallCable))]
+    [NotifyPropertyChangedFor(nameof(ShowCableActionSection))]
     [NotifyCanExecuteChangedFor(nameof(InstallCableCommand))]
     private DriverReadinessStatus _driverStatus;
 
@@ -724,9 +740,12 @@ public partial class EnvironmentViewModel : ObservableObject
     private CableOutputReadiness _cableOutputStatus = CableOutputReadiness.Unknown;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowCableActionSection))]
     private string _cableInstallMessage = string.Empty;
 
     public bool CanInstallCable => DriverStatus == DriverReadinessStatus.NotInstalled;
+
+    public bool ShowCableActionSection => CanInstallCable || !string.IsNullOrWhiteSpace(CableInstallMessage);
 
     [RelayCommand(CanExecute = nameof(CanInstallCable))]
     private async Task InstallCableAsync()
@@ -787,6 +806,10 @@ public partial class EnvironmentViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(EtwStatusDescription))]
     [NotifyPropertyChangedFor(nameof(IsEtwReady))]
     [NotifyPropertyChangedFor(nameof(BthPortRegistryStatus))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeColor))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeBgColor))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeBorderColor))]
+    [NotifyPropertyChangedFor(nameof(ShowBthPortVerifyHint))]
     private bool _isEtwStreamSilent;
 
     private bool IsEtwRunningSilent => IsEtwStreamSilent &&
@@ -875,6 +898,10 @@ public partial class EnvironmentViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(BthPortRegistryStatus))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeColor))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeBgColor))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeBorderColor))]
+    [NotifyPropertyChangedFor(nameof(ShowBthPortVerifyHint))]
     [NotifyPropertyChangedFor(nameof(BthPortRestartNeedsElevation))]
     [NotifyPropertyChangedFor(nameof(ShowRestartBluetooth))]
     [NotifyCanExecuteChangedFor(nameof(RestartBluetoothCommand))]
@@ -882,18 +909,30 @@ public partial class EnvironmentViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(BthPortRegistryStatus))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeColor))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeBgColor))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeBorderColor))]
+    [NotifyPropertyChangedFor(nameof(ShowBthPortVerifyHint))]
     [NotifyPropertyChangedFor(nameof(ShowRestartBluetooth))]
     [NotifyCanExecuteChangedFor(nameof(RestartBluetoothCommand))]
     private bool _bthPortRestartPending;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(BthPortRegistryStatus))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeColor))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeBgColor))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeBorderColor))]
+    [NotifyPropertyChangedFor(nameof(ShowBthPortVerifyHint))]
     [NotifyPropertyChangedFor(nameof(ShowRestartBluetooth))]
     [NotifyCanExecuteChangedFor(nameof(RestartBluetoothCommand))]
     private bool _hasIncompleteSupplementaryCapture;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(BthPortRegistryStatus))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeColor))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeBgColor))]
+    [NotifyPropertyChangedFor(nameof(BthPortStatusBadgeBorderColor))]
+    [NotifyPropertyChangedFor(nameof(ShowBthPortVerifyHint))]
     private bool _isBthPortCaptureVerified;
 
     [ObservableProperty]
@@ -905,6 +944,21 @@ public partial class EnvironmentViewModel : ObservableObject
         HasIncompleteSupplementaryCapture ? "Env_BthPort_Incomplete" :
         IsEtwStreamSilent ? "Env_BthPort_Silent" :
         IsBthPortCaptureVerified ? "Env_BthPort_Verified" : "Env_BthPort_Unverified");
+
+    private bool HasBthPortAttentionState =>
+        !IsBthPortRegistryConfigured || BthPortRestartPending || HasIncompleteSupplementaryCapture || IsEtwStreamSilent;
+
+    public string BthPortStatusBadgeColor => HasBthPortAttentionState ? "#FFB347" :
+        IsBthPortCaptureVerified ? "#44FF88" : "#88CCFF";
+
+    public string BthPortStatusBadgeBgColor => HasBthPortAttentionState ? "#3D2E18" :
+        IsBthPortCaptureVerified ? "#1C3827" : "#1E2836";
+
+    public string BthPortStatusBadgeBorderColor => HasBthPortAttentionState ? "#8A5A1A" :
+        IsBthPortCaptureVerified ? "#2D6A42" : "#385373";
+
+    public bool ShowBthPortVerifyHint =>
+        IsBthPortRegistryConfigured && !BthPortRestartPending && !HasIncompleteSupplementaryCapture && !IsEtwStreamSilent && !IsBthPortCaptureVerified;
     public bool BthPortRestartNeedsElevation => !IsBthPortRegistryConfigured && !IsAdministrator;
     public bool ShowRestartBluetooth => !IsBthPortRegistryConfigured
         ? IsAdministrator : BthPortRestartPending || HasIncompleteSupplementaryCapture;
@@ -1139,6 +1193,10 @@ public partial class EnvironmentViewModel : ObservableObject
         OnPropertyChanged(nameof(EtwStatusBadgeText));
         OnPropertyChanged(nameof(EtwStatusDescription));
         OnPropertyChanged(nameof(BthPortRegistryStatus));
+        OnPropertyChanged(nameof(BthPortStatusBadgeColor));
+        OnPropertyChanged(nameof(BthPortStatusBadgeBgColor));
+        OnPropertyChanged(nameof(BthPortStatusBadgeBorderColor));
+        OnPropertyChanged(nameof(ShowBthPortVerifyHint));
         OnPropertyChanged(nameof(IsAdministrator));
         OnPropertyChanged(nameof(AdminStatusBadgeText));
         OnPropertyChanged(nameof(AdminStatusBadgeColor));
@@ -1831,6 +1889,8 @@ public partial class AppIntegrationItemViewModel : ObservableObject
         _isEnabled = isEnabled;
         _onChanged = onChanged;
     }
+
+    public override string ToString() => Name;
 
     partial void OnIsEnabledChanged(bool value)
     {

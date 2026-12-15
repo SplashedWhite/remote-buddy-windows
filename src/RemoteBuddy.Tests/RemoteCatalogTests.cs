@@ -142,4 +142,42 @@ public class RemoteCatalogTests
         Assert.True(g9n9nDecoded.Recognized);
         Assert.Equal([RemoteButton.Input], g9n9nDecoded.Buttons);
     }
+
+    [Fact]
+    public void AllRemotes_MappingCanvas_HaveMonotonicLeaderLineOrderOnEachSide()
+    {
+        static List<(double TargetY, double AnchorY)> GetSidePoints(RemoteMappingCanvasSpec spec, RemoteMappingSide side)
+        {
+            var points = spec.ButtonPlacements
+                .Where(p => p.Side == side)
+                .Select(p => (p.TargetY, AnchorY: p.Anchor.Y))
+                .ToList();
+
+            if (spec.VoicePlacement.Side == side)
+            {
+                points.Add((spec.VoicePlacement.TargetY, spec.VoicePlacement.Anchor.Y));
+            }
+
+            return points.OrderBy(p => p.TargetY).ToList();
+        }
+
+        foreach (var def in RemoteCatalog.All)
+        {
+            var canvas = def.MappingCanvas;
+            foreach (var side in new[] { RemoteMappingSide.Left, RemoteMappingSide.Right })
+            {
+                var sidePoints = GetSidePoints(canvas, side);
+                Assert.NotEmpty(sidePoints);
+                for (int i = 1; i < sidePoints.Count; i++)
+                {
+                    Assert.True(
+                        sidePoints[i - 1].TargetY < sidePoints[i].TargetY,
+                        $"{def.ModelType} {side} TargetY is not strictly increasing at index {i}: {sidePoints[i - 1].TargetY} vs {sidePoints[i].TargetY}");
+                    Assert.True(
+                        sidePoints[i - 1].AnchorY <= sidePoints[i].AnchorY,
+                        $"{def.ModelType} {side} AnchorY reverses vertical order at index {i}: {sidePoints[i - 1].AnchorY} vs {sidePoints[i].AnchorY}");
+                }
+            }
+        }
+    }
 }

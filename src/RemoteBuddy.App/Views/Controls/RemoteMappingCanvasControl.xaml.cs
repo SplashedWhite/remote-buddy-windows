@@ -3,6 +3,7 @@
 
 using System.ComponentModel;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -272,6 +273,7 @@ public partial class RemoteMappingCanvasControl : UserControl
             BorderThickness = new Thickness(active || selected || hasOverride ? 1.5 : 1),
             Cursor = Cursors.Hand
         };
+        AutomationProperties.SetName(border, MappingItemViewModel.GetButtonDisplayName(button));
         border.MouseLeftButtonDown += (_, _) => _vm?.SelectButton(button);
 
         var root = new StackPanel();
@@ -337,6 +339,7 @@ public partial class RemoteMappingCanvasControl : UserControl
                 ToolTip = $"{MappingItemViewModel.GetButtonDisplayName(button)} · {title}\n{detailed}" +
                     (changed.Contains(trigger) ? "\n" + AppLocalization.Get("Canvas_DiffersFromDefault") : string.Empty)
             };
+            AutomationProperties.SetName(chipBtn, $"{MappingItemViewModel.GetButtonDisplayName(button)} · {title}: {detailed}");
             chipBtn.Click += (_, e) =>
             {
                 e.Handled = true;
@@ -355,7 +358,7 @@ public partial class RemoteMappingCanvasControl : UserControl
             {
                 Text = summary,
                 FontSize = 11,
-                FontWeight = trigger == ButtonTrigger.SingleClick ? FontWeights.SemiBold : FontWeights.Normal,
+                FontWeight = summary != notSetText ? FontWeights.SemiBold : FontWeights.Normal,
                 Foreground = changed.Contains(trigger) ? AppOverrideBorder : summary == notSetText ? SecondaryText : PrimaryText,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 MaxWidth = Math.Max(40, (width - 36) / 3.0),
@@ -384,6 +387,7 @@ public partial class RemoteMappingCanvasControl : UserControl
             BorderThickness = new Thickness(voiceActive ? 1.5 : 1),
             Cursor = Cursors.Hand
         };
+        AutomationProperties.SetName(border, AppLocalization.Get("Onboarding_Key_Voice"));
         border.MouseLeftButtonDown += (_, _) => _vm?.OpenVoiceIntegrationCommand.Execute(null);
 
         var root = new StackPanel();
