@@ -102,6 +102,7 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
     private readonly Action? _openNewRemoteProbe;
     private readonly Action<RemoteDevice> _onDeviceDiscovered;
     private readonly Action<ulong, bool, string> _onConnectionChanged;
+    private readonly Action<ulong, RemoteConnectionDisplayState> _onConnectionDisplayStateChanged;
     private readonly object _gainSaveLock = new();
     private System.Threading.Timer? _gainSaveTimer;
     private bool _hasPendingGainSave;
@@ -144,6 +145,7 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
         {
             dev.PropertyChanged += OnDevicePropertyChanged;
             dev.IsConnected = _bt.IsDeviceReady(dev.BluetoothAddress);
+            dev.ConnectionDisplayState = _bt.GetDeviceConnectionState(dev.BluetoothAddress);
 
             if (string.IsNullOrEmpty(dev.HidDevicePath) && dev.BluetoothAddress != 0)
             {
@@ -157,7 +159,10 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
                     dev.HidCaptureStatus = AppLocalization.Get("Devices_HidStatus_Ready");
                 }
             }
+        }
 
+        foreach (var dev in RemoteDeviceNamePolicy.PrioritizeConnected(_config.Current.Devices, d => d.IsConnected))
+        {
             DiscoveredDevices.Add(dev);
         }
 
@@ -199,7 +204,9 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
                 foreach (var dev in DiscoveredDevices)
                 {
                     dev.IsConnected = _bt.IsDeviceReady(dev.BluetoothAddress);
+                    dev.ConnectionDisplayState = _bt.GetDeviceConnectionState(dev.BluetoothAddress);
                 }
+                SortDiscoveredDevicesInPlace();
                 var connectedDev = DiscoveredDevices.FirstOrDefault(d => d.IsConnected);
                 if (connectedDev != null)
                 {
@@ -221,7 +228,32 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
                 Update();
             }
         };
+        _onConnectionDisplayStateChanged = (addr, state) =>
+        {
+            void Update()
+            {
+                var dev = DiscoveredDevices.FirstOrDefault(d => d.BluetoothAddress == addr);
+                if (dev != null)
+                {
+                    dev.ConnectionDisplayState = state;
+                }
+                if (state == RemoteConnectionDisplayState.Connected)
+                {
+                    ConnectionFeedbackMessage = string.Empty;
+                }
+            }
+
+            if (App.Current?.Dispatcher != null && !App.Current.Dispatcher.CheckAccess())
+            {
+                App.Current.Dispatcher.BeginInvoke(Update);
+            }
+            else
+            {
+                Update();
+            }
+        };
         _bt.ConnectionStatusChanged += _onConnectionChanged;
+        _bt.ConnectionDisplayStateChanged += _onConnectionDisplayStateChanged;
         _bt.ConnectedDeviceInformationChanged += OnConnectedDeviceInformationChanged;
         _bt.BatteryLevelChanged += OnBatteryLevelChanged;
         RefreshHardwareDetails();
@@ -247,6 +279,7 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
             {
                 dev.PropertyChanged += OnDevicePropertyChanged;
                 dev.IsConnected = _bt.IsDeviceReady(dev.BluetoothAddress);
+                dev.ConnectionDisplayState = _bt.GetDeviceConnectionState(dev.BluetoothAddress);
 
                 if (string.IsNullOrEmpty(dev.HidDevicePath) && dev.BluetoothAddress != 0)
                 {
@@ -260,7 +293,10 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
                         dev.HidCaptureStatus = AppLocalization.Get("Devices_HidStatus_Ready");
                     }
                 }
+            }
 
+            foreach (var dev in RemoteDeviceNamePolicy.PrioritizeConnected(_config.Current.Devices, d => d.IsConnected))
+            {
                 DiscoveredDevices.Add(dev);
             }
             SelectedDevice = DiscoveredDevices.FirstOrDefault(d => d.Id == _config.Current.SelectedDeviceId);
@@ -417,6 +453,7 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
         }
         _bt.DeviceDiscovered -= _onDeviceDiscovered;
         _bt.ConnectionStatusChanged -= _onConnectionChanged;
+        _bt.ConnectionDisplayStateChanged -= _onConnectionDisplayStateChanged;
         _bt.ConnectedDeviceInformationChanged -= OnConnectedDeviceInformationChanged;
         _bt.BatteryLevelChanged -= OnBatteryLevelChanged;
         foreach (var dev in DiscoveredDevices)
@@ -490,15 +527,26 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
             SelectedDevice = canonical;
             _bt.SetDeviceVoiceSettings(canonical);
             foreach (var connectedDevice in DiscoveredDevices)
+            {
                 connectedDevice.IsConnected = _bt.IsDeviceReady(connectedDevice.BluetoothAddress);
+                connectedDevice.ConnectionDisplayState = _bt.GetDeviceConnectionState(connectedDevice.BluetoothAddress);
+            }
             if (!hadPhysicalMatch || !DiscoveredDevices.Contains(canonical))
             {
                 Reload();
                 DevicesChanged?.Invoke();
             }
+            else
+            {
+                SortDiscoveredDevicesInPlace();
+            }
         }
         else
         {
+            var currentState = _bt.GetDeviceConnectionState(device.BluetoothAddress);
+            device.ConnectionDisplayState = currentState == RemoteConnectionDisplayState.Disconnected
+                ? RemoteConnectionDisplayState.ConnectionFailed
+                : currentState;
             ConnectionFeedbackMessage = string.IsNullOrWhiteSpace(errorMessage)
                 ? AppLocalization.Format("Devices_ConnectFailed_Default", device.DisplayName)
                 : AppLocalization.Format("Devices_ConnectFailed_Error", device.DisplayName, errorMessage);
@@ -526,6 +574,27 @@ public partial class DevicesViewModel : ObservableObject, IDisposable
         if (device == null) return;
         _bt.DisconnectDevice(device.BluetoothAddress);
         device.IsConnected = false;
+        device.ConnectionDisplayState = RemoteConnectionDisplayState.Disconnected;
+        SortDiscoveredDevicesInPlace();
+    }
+
+    private void SortDiscoveredDevicesInPlace()
+    {
+        var current = new HashSet<RemoteDevice>(DiscoveredDevices);
+        var canonical = _config.Current.Devices.Where(current.Contains).ToList();
+        foreach (var dev in DiscoveredDevices)
+        {
+            if (!canonical.Contains(dev)) canonical.Add(dev);
+        }
+        var ordered = RemoteDeviceNamePolicy.PrioritizeConnected(canonical, d => d.IsConnected);
+        for (int targetIndex = 0; targetIndex < ordered.Count; targetIndex++)
+        {
+            int currentIndex = DiscoveredDevices.IndexOf(ordered[targetIndex]);
+            if (currentIndex >= 0 && currentIndex != targetIndex)
+            {
+                DiscoveredDevices.Move(currentIndex, targetIndex);
+            }
+        }
     }
 
     [RelayCommand]
@@ -1489,6 +1558,7 @@ public partial class GeneralViewModel : ObservableObject, IDisposable
     private readonly Action<WizardMode> _openWizard;
     private readonly Action<string> _navigate;
     private readonly Action<ulong, bool, string> _connectionChangedHandler;
+    private readonly Action<ulong, RemoteConnectionDisplayState> _connectionDisplayStateChangedHandler;
     private int _currentTipIndex;
     internal Action<string> OpenUrlAction { get; set; } = AppLinks.OpenExternalUrl;
 
@@ -1706,17 +1776,88 @@ public partial class GeneralViewModel : ObservableObject, IDisposable
         _ => AppLocalization.Get("General_Perm_AudioMissing")
     };
 
-    public bool RemoteReady => _bt.IsConnected;
-    public string RemoteStatusText => AppLocalization.Get(RemoteReady ? "Common_Connected" : "Common_Disconnected");
-    public string RemoteStatusBrush => RemoteReady ? "#44FF88" : "#FFAA33";
-    public string RemoteBadgeBackground => RemoteReady ? "#1C3827" : "#332200";
-    public string RemoteBorderBrush => RemoteReady ? "#2D6A42" : "#664400";
-    public string RemoteIcon => RemoteReady ? "✓" : "⚠";
+    public RemoteConnectionDisplayState AggregateRemoteState
+    {
+        get
+        {
+            if (_bt.IsConnected) return RemoteConnectionDisplayState.Connected;
+            var best = RemoteConnectionDisplayState.Disconnected;
+            foreach (var dev in _config.Current.Devices)
+            {
+                var state = _bt.GetDeviceConnectionState(dev.BluetoothAddress);
+                if (state == RemoteConnectionDisplayState.Connected) continue;
+                if (GetRemoteStatePriority(state) > GetRemoteStatePriority(best))
+                {
+                    best = state;
+                }
+            }
+            return best;
+        }
+    }
+
+    private static int GetRemoteStatePriority(RemoteConnectionDisplayState state) => state switch
+    {
+        RemoteConnectionDisplayState.Connected => 5,
+        RemoteConnectionDisplayState.Connecting => 4,
+        RemoteConnectionDisplayState.ConnectionFailed => 3,
+        RemoteConnectionDisplayState.WaitingForWake => 2,
+        RemoteConnectionDisplayState.Sleeping => 1,
+        _ => 0
+    };
+
+    public bool RemoteReady => AggregateRemoteState == RemoteConnectionDisplayState.Connected;
+    public string RemoteStatusText => AggregateRemoteState switch
+    {
+        RemoteConnectionDisplayState.Connected => AppLocalization.Get("Common_Connected"),
+        RemoteConnectionDisplayState.Connecting => AppLocalization.Get("Common_Connecting"),
+        RemoteConnectionDisplayState.Sleeping => AppLocalization.Get("Common_Sleeping"),
+        RemoteConnectionDisplayState.WaitingForWake => AppLocalization.Get("Common_WaitingForWake"),
+        RemoteConnectionDisplayState.ConnectionFailed => AppLocalization.Get("Common_ConnectionFailed"),
+        _ => AppLocalization.Get("Common_Disconnected")
+    };
+    public string RemoteStatusBrush => AggregateRemoteState switch
+    {
+        RemoteConnectionDisplayState.Connected => "#44FF88",
+        RemoteConnectionDisplayState.Connecting => "#88CCFF",
+        RemoteConnectionDisplayState.ConnectionFailed => "#FF6666",
+        _ => "#FFAA33"
+    };
+    public string RemoteBadgeBackground => AggregateRemoteState switch
+    {
+        RemoteConnectionDisplayState.Connected => "#1C3827",
+        RemoteConnectionDisplayState.Connecting => "#1E2836",
+        RemoteConnectionDisplayState.ConnectionFailed => "#3D1818",
+        _ => "#332200"
+    };
+    public string RemoteBorderBrush => AggregateRemoteState switch
+    {
+        RemoteConnectionDisplayState.Connected => "#2D6A42",
+        RemoteConnectionDisplayState.Connecting => "#385373",
+        RemoteConnectionDisplayState.ConnectionFailed => "#8A2D2D",
+        _ => "#664400"
+    };
+    public string RemoteIcon => AggregateRemoteState switch
+    {
+        RemoteConnectionDisplayState.Connected => "✓",
+        RemoteConnectionDisplayState.Connecting => "…",
+        RemoteConnectionDisplayState.ConnectionFailed => "✕",
+        _ => "⚠"
+    };
     public string RemoteSummary
     {
         get
         {
-            if (!_bt.IsConnected) return AppLocalization.Get("General_Remote_None");
+            if (!_bt.IsConnected)
+            {
+                return AggregateRemoteState switch
+                {
+                    RemoteConnectionDisplayState.Connecting => AppLocalization.Get("General_Remote_Connecting"),
+                    RemoteConnectionDisplayState.Sleeping => AppLocalization.Get("General_Remote_Sleeping"),
+                    RemoteConnectionDisplayState.WaitingForWake => AppLocalization.Get("General_Remote_WaitingForWake"),
+                    RemoteConnectionDisplayState.ConnectionFailed => AppLocalization.Get("General_Remote_Failed"),
+                    _ => AppLocalization.Get("General_Remote_None")
+                };
+            }
             int count = _bt.ConnectedDeviceAddresses.Count;
             if (count > 1) return AppLocalization.Format("General_Remote_Multi", count);
             ulong activeAddr = _bt.ConnectedDeviceAddresses.FirstOrDefault();
@@ -1733,7 +1874,19 @@ public partial class GeneralViewModel : ObservableObject, IDisposable
         }
     }
 
-    internal void RefreshRemoteSummary() => OnPropertyChanged(nameof(RemoteSummary));
+    internal void RefreshRemoteStatus()
+    {
+        OnPropertyChanged(nameof(AggregateRemoteState));
+        OnPropertyChanged(nameof(RemoteReady));
+        OnPropertyChanged(nameof(RemoteStatusText));
+        OnPropertyChanged(nameof(RemoteStatusBrush));
+        OnPropertyChanged(nameof(RemoteBadgeBackground));
+        OnPropertyChanged(nameof(RemoteBorderBrush));
+        OnPropertyChanged(nameof(RemoteIcon));
+        OnPropertyChanged(nameof(RemoteSummary));
+    }
+
+    internal void RefreshRemoteSummary() => RefreshRemoteStatus();
 
     public bool IntegrationReady => !string.IsNullOrEmpty(_config.Current.InputTool.Shortcut);
     public string IntegrationStatusText => AppLocalization.Get(IntegrationReady ? "Common_Configured" : "Common_Unconfigured");
@@ -1785,7 +1938,19 @@ public partial class GeneralViewModel : ObservableObject, IDisposable
                 RefreshState();
             }
         };
+        _connectionDisplayStateChangedHandler = (_, _) =>
+        {
+            if (System.Windows.Application.Current?.Dispatcher != null)
+            {
+                System.Windows.Application.Current.Dispatcher.BeginInvoke(new Action(RefreshState));
+            }
+            else
+            {
+                RefreshState();
+            }
+        };
         _bt.ConnectionStatusChanged += _connectionChangedHandler;
+        _bt.ConnectionDisplayStateChanged += _connectionDisplayStateChangedHandler;
     }
 
     public GeneralViewModel(ConfigService config, IBluetoothManager bt, Action openOnboarding, Action<string> navigate)
@@ -1823,13 +1988,7 @@ public partial class GeneralViewModel : ObservableObject, IDisposable
 
         NotifyPermissionsSummaryChanged();
 
-        OnPropertyChanged(nameof(RemoteReady));
-        OnPropertyChanged(nameof(RemoteStatusText));
-        OnPropertyChanged(nameof(RemoteStatusBrush));
-        OnPropertyChanged(nameof(RemoteBadgeBackground));
-        OnPropertyChanged(nameof(RemoteBorderBrush));
-        OnPropertyChanged(nameof(RemoteIcon));
-        OnPropertyChanged(nameof(RemoteSummary));
+        RefreshRemoteStatus();
 
         OnPropertyChanged(nameof(IntegrationReady));
         OnPropertyChanged(nameof(IntegrationStatusText));
@@ -1955,6 +2114,7 @@ public partial class GeneralViewModel : ObservableObject, IDisposable
         }
 
         _bt.ConnectionStatusChanged -= _connectionChangedHandler;
+        _bt.ConnectionDisplayStateChanged -= _connectionDisplayStateChangedHandler;
     }
 
     [RelayCommand]

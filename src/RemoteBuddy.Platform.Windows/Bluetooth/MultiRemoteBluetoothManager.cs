@@ -43,6 +43,7 @@ public sealed class MultiRemoteBluetoothManager : IBluetoothManager
             isDeviceReady: IsDeviceReady,
             isDeviceOsConnectedAsync: WinRtBluetoothConnectionWatcher.IsDeviceOsConnectedAsync,
             connectImplAsync: ConnectDirectAsync);
+        _autoReconnect.DeviceStateChanged += OnAutoReconnectDeviceStateChanged;
         _connectionWatcher.DeviceOsConnected += OnWatcherDeviceOsConnected;
         _connectionWatcher.DeviceOsDisconnected += OnWatcherDeviceOsDisconnected;
         _connectionWatcher.BluetoothRadioRestored += OnBluetoothRadioRestored;
@@ -100,6 +101,7 @@ public sealed class MultiRemoteBluetoothManager : IBluetoothManager
     public float CurrentGain { get => Current?.CurrentGain ?? RemoteDevice.DefaultMicrophoneGain; set { if (Current is { } remote) remote.CurrentGain = value; } }
     public G9N9NVoiceButtonMode VoiceButtonMode { get => Current?.VoiceButtonMode ?? G9N9NVoiceButtonMode.SmartToggle; set { if (Current is { } remote) remote.VoiceButtonMode = value; } }
     public bool IsDeviceReady(ulong address) => _remotes.GetValueOrDefault(address)?.Remote is { IsReady: true, IsConnected: true };
+    public RemoteConnectionDisplayState GetDeviceConnectionState(ulong address) => _autoReconnect.GetDeviceState(address);
     public Guid? GetDeviceContainerId(ulong address) => _remotes.GetValueOrDefault(address)?.Remote.ConnectedDeviceContainerId;
     public RemoteDeviceInformation? GetDeviceInformation(ulong address) => _remotes.GetValueOrDefault(address)?.Remote.ConnectedDeviceInformation;
     public int GetBatteryLevel(ulong address) => _remotes.GetValueOrDefault(address)?.Remote.GetBatteryLevel(address) ?? -1;
@@ -120,6 +122,10 @@ public sealed class MultiRemoteBluetoothManager : IBluetoothManager
 
     public event Action<RemoteDevice>? DeviceDiscovered;
     public event Action<ulong, bool, string>? ConnectionStatusChanged;
+    public event Action<ulong, RemoteConnectionDisplayState>? ConnectionDisplayStateChanged;
+
+    private void OnAutoReconnectDeviceStateChanged(ulong address, RemoteConnectionDisplayState state) =>
+        ConnectionDisplayStateChanged?.Invoke(address, state);
     public event Action<ulong>? ConnectedDeviceInformationChanged;
     public event Action<ulong>? BatteryLevelChanged;
     public event Action<ulong, float>? AudioLevelChanged;
@@ -254,6 +260,12 @@ public sealed class MultiRemoteBluetoothManager : IBluetoothManager
         _autoReconnect.NotifyHidDeviceArrival(address);
     }
 
+    public void NotifyRemoteActivity(ulong address)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        _autoReconnect.NotifyRemoteActivity(address);
+    }
+
     public void RemoveDevice(ulong address)
     {
         _autoReconnect.RemoveTarget(address);
@@ -301,6 +313,7 @@ public sealed class MultiRemoteBluetoothManager : IBluetoothManager
         _connectionWatcher.DeviceOsDisconnected -= OnWatcherDeviceOsDisconnected;
         _connectionWatcher.BluetoothRadioRestored -= OnBluetoothRadioRestored;
         _connectionWatcher.Dispose();
+        _autoReconnect.DeviceStateChanged -= OnAutoReconnectDeviceStateChanged;
         _autoReconnect.Dispose();
 
         ManagedRemote[] snapshot;
