@@ -7,6 +7,7 @@ using RemoteBuddy.Core.Bluetooth;
 using RemoteBuddy.Core.Config;
 using RemoteBuddy.Core.Diagnostics;
 using RemoteBuddy.Core.Integrations;
+using RemoteBuddy.Core.Localization;
 using RemoteBuddy.Core.Models;
 using RemoteBuddy.Core.Remotes;
 using RemoteBuddy.Platform.Windows.Input;
@@ -125,6 +126,7 @@ public class MainViewModelTests
         public event Action<ulong>? VoiceSessionStarted;
         public event Action<ulong>? VoiceSessionEnded;
         public event Action<ulong, string>? AudioOutputFailed;
+        public event Action<ulong>? VoiceAudioInactivityTimedOut;
         public event Action<ulong, RemoteButton, bool>? GattButtonEvent;
 
         public int StartVoiceSessionCount { get; private set; }
@@ -154,6 +156,7 @@ public class MainViewModelTests
             VoiceSessionEnded?.Invoke(address);
         }
         public void RaiseAudioOutputFailed(ulong address, string reason) => AudioOutputFailed?.Invoke(address, reason);
+        public void RaiseVoiceAudioInactivityTimedOut(ulong address) => VoiceAudioInactivityTimedOut?.Invoke(address);
         public void RaiseGattButtonEvent(ulong address, RemoteButton button, bool isDown) => GattButtonEvent?.Invoke(address, button, isDown);
 
         public void StartScanning() => IsScanning = true;
@@ -2637,6 +2640,34 @@ public class MainViewModelTests
             bt.RaiseVoiceSessionStarted(bt.ConnectedDeviceAddress);
             Assert.False(vm.HasWarningBanner);
             Assert.Equal(string.Empty, vm.WarningBannerMessage);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void VoiceAudioInactivityTimedOut_RecordsFailureFeedback()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"voice-timeout-{Guid.NewGuid():N}.json");
+        try
+        {
+            var config = new ConfigService(path);
+            var bt = new TestBluetoothManager { IsConnected = true, IsReady = true, ConnectedDeviceAddress = 0x112233445566 };
+            bt.ReadyAddresses.Add(bt.ConnectedDeviceAddress);
+            using var vm = new MainViewModel(config, bt)
+            {
+                SendVoiceShortcutDownForTest = _ => true,
+                SendVoiceShortcutUpForTest = _ => true
+            };
+
+            bt.RaiseVoiceAudioInactivityTimedOut(bt.ConnectedDeviceAddress);
+
+            Assert.NotNull(vm.ActionFeedbackCenter.CurrentPresentation);
+            Assert.Equal(ActionFeedbackKind.Failure, vm.ActionFeedbackCenter.CurrentPresentation.Kind);
+            Assert.Contains(AppLocalization.Get("Feedback_VoiceInput"), vm.ActionFeedbackCenter.CurrentPresentation.Title);
+            Assert.Equal(AppLocalization.Get("Feedback_Voice_AudioInactivityTimeout"), vm.ActionFeedbackCenter.CurrentPresentation.Message);
         }
         finally
         {
