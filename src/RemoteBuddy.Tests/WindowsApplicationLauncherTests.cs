@@ -168,7 +168,8 @@ public sealed class WindowsApplicationLauncherTests
                 "  /id AudioPlaybackDiagnostic  ",
                 (path, args, _) => { launchedPath = path; launchedArgs = args; return true; },
                 findRunningWindow: (_, _) => 0,
-                activateWindow: _ => { activateCalled = true; return true; });
+                activateWindow: _ => { activateCalled = true; return true; },
+                schedulePostLaunchActivation: (_, _) => { });
 
             Assert.True(accepted);
             Assert.False(activateCalled);
@@ -197,7 +198,8 @@ public sealed class WindowsApplicationLauncherTests
                 "   ",
                 (path, args, _) => { launchedPath = path; launchedArgs = args; return true; },
                 findRunningWindow: (_, _) => 0,
-                activateWindow: _ => true);
+                activateWindow: _ => true,
+                schedulePostLaunchActivation: (_, _) => { });
 
             Assert.True(accepted);
             Assert.Equal(Path.GetFullPath(tempExe), launchedPath);
@@ -279,5 +281,215 @@ public sealed class WindowsApplicationLauncherTests
         Assert.False(accepted);
         Assert.Empty(directCalls);
         Assert.Equal("Desktop Shell is unavailable.", Assert.Single(failures));
+    }
+
+    [Fact]
+    public void PackagedApplicationActivatesRunningWindowInsteadOfRelaunching()
+    {
+        var profile = new CustomApplicationProfile
+        {
+            ApplicationUserModelId = "Vendor.Editor_abcd123456789!Editor"
+        };
+        bool launchCalled = false;
+        bool postLaunchScheduled = false;
+        nint activatedHandle = 0;
+
+        bool accepted = WindowsApplicationLauncher.LaunchOrActivateCustom(
+            profile,
+            arguments: null,
+            (_, _, _) => { launchCalled = true; return true; },
+            activateWindow: hwnd => { activatedHandle = hwnd; return true; },
+            findRunningPackagedWindow: appId => appId == profile.ApplicationUserModelId ? 4321 : 0,
+            schedulePostLaunchActivation: (_, _) => postLaunchScheduled = true);
+
+        Assert.True(accepted);
+        Assert.False(launchCalled);
+        Assert.False(postLaunchScheduled);
+        Assert.Equal((nint)4321, activatedHandle);
+    }
+
+    [Fact]
+    public void PackagedApplicationFallsBackToLaunchAndSchedulesPostLaunchActivationWhenNotRunning()
+    {
+        var profile = new CustomApplicationProfile
+        {
+            ApplicationUserModelId = "Vendor.Editor_abcd123456789!Editor"
+        };
+        string? launchedTarget = null;
+        bool postLaunchScheduled = false;
+
+        bool accepted = WindowsApplicationLauncher.LaunchOrActivateCustom(
+            profile,
+            arguments: null,
+            (target, _, _) => { launchedTarget = target; return true; },
+            activateWindow: _ => true,
+            findRunningPackagedWindow: _ => 0,
+            schedulePostLaunchActivation: (_, _) => postLaunchScheduled = true);
+
+        Assert.True(accepted);
+        Assert.Equal(@"shell:AppsFolder\Vendor.Editor_abcd123456789!Editor", launchedTarget);
+        Assert.True(postLaunchScheduled);
+    }
+
+    [Fact]
+    public void CustomApplicationSchedulesPostLaunchActivationWhenWindowNotYetVisible()
+    {
+        string tempExe = Path.Combine(Path.GetTempPath(), $"rb-tray-wake-{Guid.NewGuid():N}.exe");
+        File.WriteAllBytes(tempExe, []);
+        try
+        {
+            var profile = new CustomApplicationProfile { ExecutablePath = tempExe };
+            int findCount = 0;
+            nint activatedHandle = 0;
+            bool postLaunchScheduled = false;
+
+            bool accepted = WindowsApplicationLauncher.LaunchOrActivateCustom(
+                profile,
+                arguments: null,
+                (_, _, _) => true,
+                findRunningWindow: (_, _) => ++findCount == 1 ? 0 : 9876,
+                activateWindow: hwnd => { activatedHandle = hwnd; return true; },
+                schedulePostLaunchActivation: (find, activate) =>
+                {
+                    postLaunchScheduled = true;
+                    nint hwnd = find();
+                    if (hwnd != 0) activate(hwnd);
+                });
+
+            Assert.True(accepted);
+            Assert.True(postLaunchScheduled);
+            Assert.Equal((nint)9876, activatedHandle);
+        }
+        finally
+        {
+            if (File.Exists(tempExe)) File.Delete(tempExe);
+        }
+    }
+
+    [Fact]
+    public void CustomApplicationDoesNotSchedulePostLaunchActivationWhenLaunchFails()
+    {
+        string tempExe = Path.Combine(Path.GetTempPath(), $"rb-launch-fail-{Guid.NewGuid():N}.exe");
+        File.WriteAllBytes(tempExe, []);
+        try
+        {
+            var profile = new CustomApplicationProfile { ExecutablePath = tempExe };
+            bool postLaunchScheduled = false;
+
+            bool accepted = WindowsApplicationLauncher.LaunchOrActivateCustom(
+                profile,
+                arguments: null,
+                (_, _, _) => false,
+                findRunningWindow: (_, _) => 0,
+                activateWindow: _ => true,
+                schedulePostLaunchActivation: (_, _) => postLaunchScheduled = true);
+
+            Assert.False(accepted);
+            Assert.False(postLaunchScheduled);
+        }
+        finally
+        {
+            if (File.Exists(tempExe)) File.Delete(tempExe);
+        }
+    }
+
+    [Theory]
+    [InlineData(@"C:\Apps\Slack\slack.exe", @"C:\Apps\Slack\slack.exe", true)]
+    [InlineData(@"C:\Apps\Slack\slack.exe", @"C:\Apps\Slack\app-4.39\slack.exe", true)]
+    [InlineData(@"C:\Apps\DingDing\DingtalkLauncher.exe", @"C:\Apps\DingDing\main\current\DingTalk.exe", true)]
+    [InlineData(@"C:\Apps\Slack\slack.exe", @"C:\Apps\Slack2\slack.exe", false)]
+    [InlineData(@"C:\Apps\Slack\slack.exe", null, false)]
+    public void IsSameOrChildDirectoryMatchesLauncherAndNestedExecutable(
+        string configuredExecutable,
+        string? runningExecutable,
+        bool expected)
+    {
+        Assert.Equal(expected, WindowsApplicationLauncher.IsSameOrChildDirectory(configuredExecutable, runningExecutable));
+    }
+
+    [Theory]
+    [InlineData(@"C:\Apps\DingDing\DingtalkLauncher.exe", true)]
+    [InlineData(@"C:\Program Files\WeChat\WeChat.exe", true)]
+    [InlineData(@"C:\Users\alice\AppData\Local\slack\slack.exe", true)]
+    [InlineData(@"C:\Windows\System32\notepad.exe", false)]
+    [InlineData(@"C:\Windows\explorer.exe", false)]
+    [InlineData(@"C:\Program Files\tool.exe", false)]
+    [InlineData(@"C:\ProgramData\tool.exe", false)]
+    [InlineData(@"C:\Users\alice\Desktop\tool.exe", false)]
+    [InlineData(@"C:\Users\alice\Downloads\tool.exe", false)]
+    [InlineData(@"C:\Users\alice\AppData\Local\tool.exe", false)]
+    [InlineData(@"C:\Users\alice\AppData\Roaming\tool.exe", false)]
+    [InlineData(@"C:\Users\alice\AppData\Local\Programs\app.exe", false)]
+    [InlineData(@"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\wt.exe", false)]
+    [InlineData(@"C:\app.exe", false)]
+    public void IsDedicatedAppDirectoryExcludesSharedSystemAndRootFolders(string executablePath, bool expected)
+    {
+        Assert.Equal(expected, WindowsApplicationLauncher.IsDedicatedAppDirectory(executablePath));
+    }
+
+    [Theory]
+    [InlineData("Progman", true)]
+    [InlineData("WorkerW", true)]
+    [InlineData("Shell_TrayWnd", true)]
+    [InlineData("Shell_SecondaryTrayWnd", true)]
+    [InlineData("NotifyIconOverflowWindow", true)]
+    [InlineData("Windows.UI.Core.CoreWindow", true)]
+    [InlineData("CabinetWClass", false)]
+    [InlineData("ApplicationFrameWindow", false)]
+    [InlineData("Chrome_WidgetWin_1", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void IsShellChromeWindowClassExcludesDesktopTaskbarAndCoreWindow(string? className, bool expected)
+    {
+        Assert.Equal(expected, WindowsApplicationLauncher.IsShellChromeWindowClass(className));
+    }
+
+    [Fact]
+    public async Task SchedulePostLaunchActivationCancelsPreviousPendingPoll()
+    {
+        var firstActivated = new TaskCompletionSource<nint>();
+        var secondActivated = new TaskCompletionSource<nint>();
+
+        WindowsApplicationLauncher.SchedulePostLaunchActivation(
+            () => 1111,
+            hwnd => { firstActivated.TrySetResult(hwnd); return true; },
+            maxAttempts: 5,
+            intervalMs: 10_000);
+
+        WindowsApplicationLauncher.SchedulePostLaunchActivation(
+            () => 2222,
+            hwnd => { secondActivated.TrySetResult(hwnd); return true; },
+            maxAttempts: 5,
+            intervalMs: 20);
+
+        nint result = await secondActivated.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal((nint)2222, result);
+        Assert.False(firstActivated.Task.IsCompleted);
+    }
+
+    [Fact]
+    public async Task SchedulePostLaunchActivationRetriesWhenActivationInitiallyReturnsFalse()
+    {
+        int activationCalls = 0;
+        var succeeded = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        WindowsApplicationLauncher.SchedulePostLaunchActivation(
+            () => 5555,
+            _ =>
+            {
+                int call = Interlocked.Increment(ref activationCalls);
+                if (call >= 2)
+                {
+                    succeeded.TrySetResult(true);
+                    return true;
+                }
+                return false;
+            },
+            maxAttempts: 5,
+            intervalMs: 20);
+
+        await succeeded.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(60);
+        Assert.Equal(2, Volatile.Read(ref activationCalls));
     }
 }
