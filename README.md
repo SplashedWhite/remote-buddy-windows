@@ -1,3 +1,35 @@
+# 📦 归档说明
+
+本仓库 Fork 自 [zfdang/remote-buddy-windows](https://github.com/zfdang/remote-buddy-windows)，现已归档，仅作个人研究与纪念。
+
+## 关于这次修复
+
+2026 年 12 月，在使用 Google Chromecast G9N9N 遥控器作为无线麦克风时，我发现录制的人声存在明显的音量忽大忽小现象。
+
+为排查这一问题，我编写了独立的蓝牙音频采集与分析工具 G9Mic，通过采集原始蓝牙音频数据、固定音源实验以及不同解码方式的对照测试，最终将问题定位到 ATVV 协议中周期性全零 AUDIO_SYNC 消息对 ADPCM 解码状态的影响。
+
+在同一段 16.78 秒的人声样本中，修复后相邻帧电平下降超过 20 dB 的次数从 10 次减少到了 0 次。
+
+在向原作者提交 Issue 后，我也尝试独立实现了修复方案，并完成了实机验证。与此同时，原作者迅速响应，根据反馈完成了 Windows 和 macOS 两个平台的修复。
+
+经实机测试，官方新版本已解决我遇到的问题，因此无需再提交重复的 PR，也没有继续维护此 Fork 的必要。
+
+保留此仓库，作为一次发现问题、分析问题、解决问题以及参与开源社区的纪念。
+
+## 相关记录
+
+- [原始 Issue #184](https://github.com/zfdang/remote-buddy-windows/issues/184)
+- [个人修复分支](https://github.com/SplashedWhite/remote-buddy-windows/tree/fix/g9n9n-audio-sync)
+- [官方 Windows 修复 PR #187](https://github.com/zfdang/remote-buddy-windows/pull/187)
+- [官方 macOS 修复 PR #511](https://github.com/zfdang/remote-buddy/pull/511)
+
+感谢原作者的快速响应与持续维护！
+
+如需使用本软件，请前往[原项目](https://github.com/zfdang/remote-buddy-windows)下载最新版本。
+
+---
+
+
 # Remote Buddy (Windows)
 
 **简体中文** | [English](README.en.md)
