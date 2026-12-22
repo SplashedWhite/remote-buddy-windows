@@ -35,7 +35,7 @@ ATVV 是 Google Android TV 生态的低功耗蓝牙语音标准，小米与 Chro
 | `0x0C` | **MIC_OPEN** | 主机 -> 遥控器 | `[0x0C, 0x00]` (v1.0+) | 主机响应 `0x08`，同意遥控器开始采集并上报音频。 |
 | `0x0C` | **MIC_REFUSED** | 遥控器 -> 主机 | `[0x0C]` | 遥控器拒绝开麦（如电量过低或正在进行 OTA）。 |
 | `0x04` | **AUDIO_START** | 遥控器 -> 主机 | `bytes[0]=0x04, bytes[1]=Interaction, bytes[2]=Codec, bytes[3]=SessionID` | **音频流开始通知**。可确认主机的开麦命令，也可由遥控器主动发送。**必须动态捕获 `bytes[3]` 的 SessionID**，后续关麦与保活必须携带此动态 ID！ |
-| `0x0A` | **AUDIO_SYNC** | 遥控器 -> 主机 | `bytes[0]=0x0A, bytes[1..3]=Reserved, bytes[4..5]=Predictor(大端 Int16), bytes[6]=StepIndex` | **关键同步报文**：由于 BLE 丢包或重连，遥控器在流中定期发送 ADPCM 状态，**主机解码器必须立即用此值重置 Predictor 与 StepIndex**，否则解码将产生严重白噪声或啸叫。 |
+| `0x0A` | **AUDIO_SYNC** | 遥控器 -> 主机 | `bytes[0]=0x0A, bytes[1]=格式标记, bytes[2..3]=帧号(大端 UInt16), bytes[4..5]=Predictor(大端 Int16), bytes[6]=StepIndex` | 按帧号在相应帧解码前更新状态。G9N9N A0 固件 26.2 的周期性全零标记有例外，见第三节。 |
 | `0x0D` | **MIC_CLOSE** | 主机 -> 遥控器 | `[0x0D, SessionID]` (v1.0+) | 主机请求关闭麦克风。**必须带上 `AUDIO_START` 返回的动态 SessionID**。 |
 | `0x00` | **AUDIO_STOP** | 遥控器 -> 主机 | `[0x00]` | **遥控器停止确认**：遥控器确认停止音频发送。主机接收到此报文后排空残留帧。 |
 | `0x0E` | **MIC_EXTEND** | 主机 -> 遥控器 | `[0x0E, SessionID]` | **长按保活命令**：ATVV v1.0+ 语音会话建立后，主机每隔 8 秒下发一次保活，防止固件超时自动挂断音频流。 |
@@ -73,6 +73,10 @@ stateDiagram-v2
 ## 三、IMA ADPCM 解码算法与状态同步实现
 
 遥控器采集的 16kHz 音频被压缩为 4-bit IMA ADPCM（压缩比 4:1）。
+
+实测一支 G9N9N（`18D1:9450`、HID `0x0110`、A0、固件 `26.2`）在 ATVV 1.0、16 kHz、每帧 160 字节时，每 16 帧（320 ms）发送一次 `0A 02 HH LL 00 00 00`，其中 `HH LL` 为帧号。持续播放长音时也会收到这种报文。反复将解码状态清零会导致音量骤降。
+
+仅在上述设备和格式上，连续两个全零标记的帧号为 16 的倍数、相差 16 且与本地帧边界吻合时，后一个标记保留现有的 Predictor 和 StepIndex。新会话、丢包恢复后的首次同步、非零状态及其他设备仍按原逻辑处理。
 
 ### 1. 算法常数表
 ```csharp

@@ -38,7 +38,8 @@ public sealed class WinRtBluetoothManager : IBluetoothManager
         byte StepIndex,
         ushort FrameNumber,
         bool PrecededByDrop,
-        TaskCompletionSource<bool>? Completion);
+        TaskCompletionSource<bool>? Completion,
+        int ZeroSyncInterval = 0);
 
     private static readonly TimeSpan VoiceHandshakeTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan DeviceLookupTimeout = TimeSpan.FromSeconds(2);
@@ -1586,10 +1587,15 @@ public sealed class WinRtBluetoothManager : IBluetoothManager
         catch (OperationCanceledException) { }
     }
 
-    private void EnqueueAudioSync(int audioGen, short predictor, byte stepIndex, ushort frameNumber)
+    private void EnqueueAudioSync(int audioGen, ReadOnlySpan<byte> data)
     {
+        if (!ATVVProtocol.ParseAudioSync(data, out short predictor, out byte stepIndex, out ushort frameNumber))
+            return;
+
+        int zeroSyncInterval = G9N9NProtocol.UsesPeriodicZeroSync(ConnectedDeviceInformation, _capabilities, data)
+            ? G9N9NProtocol.ZeroSyncIntervalFrames : 0;
         var syncItem = new AudioWorkItem(
-            AudioWorkKind.Sync, audioGen, 0, null, 0, 0, 0, predictor, stepIndex, frameNumber, false, null);
+            AudioWorkKind.Sync, audioGen, 0, null, 0, 0, 0, predictor, stepIndex, frameNumber, false, null, zeroSyncInterval);
         lock (_audioQueueLock)
         {
             if (TryEnqueueAudioWorkItemLocked(syncItem)) return;
@@ -2619,7 +2625,7 @@ public sealed class WinRtBluetoothManager : IBluetoothManager
                                 {
                                     HandleAudioPacketLossLocked();
                                 }
-                                _frameAccumulator.Synchronize(item.Predictor, item.StepIndex, item.FrameNumber);
+                                _frameAccumulator.Synchronize(item.Predictor, item.StepIndex, item.FrameNumber, item.ZeroSyncInterval);
                             }
                             break;
 
@@ -3260,10 +3266,7 @@ public sealed class WinRtBluetoothManager : IBluetoothManager
                 break;
 
             case ATVVProtocol.OpcodeAudioSync: // 0x0A
-                if (ATVVProtocol.ParseAudioSync(data, out short predictor, out byte stepIndex, out ushort frameNumber))
-                {
-                    EnqueueAudioSync(capturedAudioGen, predictor, stepIndex, frameNumber);
-                }
+                EnqueueAudioSync(capturedAudioGen, data);
                 break;
 
             case ATVVProtocol.OpcodeStartSearch: // 0x08

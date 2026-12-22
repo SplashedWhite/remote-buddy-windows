@@ -955,6 +955,110 @@ public class AudioDecoderAndProtocolTests
         Assert.Equal(0, acc.PendingCount);
     }
 
+    private static readonly RemoteDeviceInformation G9N9NA0 = new(
+        1, ModelNumber: "A0", FirmwareRevision: "26.2",
+        PnpId: (0x18D1, 0x9450), ProductVersion: 0x0110);
+
+    [Fact]
+    public void G9N9N_PeriodicZeroSync_RequiresVerifiedHardwareAndFormat()
+    {
+        var caps = new ATVVCapabilities(0x0100, 2, 3, 160, 2, 16000);
+        byte[] sync = [0x0A, 0x02, 0, 16, 0, 0, 0];
+        Assert.True(G9N9NProtocol.UsesPeriodicZeroSync(G9N9NA0, caps, sync));
+        Assert.False(G9N9NProtocol.UsesPeriodicZeroSync(null, caps, sync));
+        Assert.False(G9N9NProtocol.UsesPeriodicZeroSync(G9N9NA0 with { PnpId = (0x18D1, 0x9451) }, caps, sync));
+        Assert.False(G9N9NProtocol.UsesPeriodicZeroSync(G9N9NA0 with { ProductVersion = 0x011B }, caps, sync));
+        Assert.False(G9N9NProtocol.UsesPeriodicZeroSync(G9N9NA0 with { ModelNumber = "A3" }, caps, sync));
+        Assert.False(G9N9NProtocol.UsesPeriodicZeroSync(G9N9NA0 with { FirmwareRevision = "26.5" }, caps, sync));
+        Assert.False(G9N9NProtocol.UsesPeriodicZeroSync(G9N9NA0, null, sync));
+        Assert.False(G9N9NProtocol.UsesPeriodicZeroSync(G9N9NA0, caps with { ReportedFrameSize = 120 }, sync));
+        Assert.False(G9N9NProtocol.UsesPeriodicZeroSync(G9N9NA0, caps with { SelectedCodec = 1, SampleRate = 8000 }, sync));
+    }
+
+    [Theory]
+    [InlineData(15 * 160, false)] // One frame early.
+    [InlineData(16 * 160 + 1, false)] // Already partway into the target frame.
+    [InlineData(16 * 160, true)] // No previous marker in the new session.
+    public void ATVVFrameAccumulator_ZeroMarkerRequiresAnAlignedBoundaryInTheSameSession(int bytes, bool restart)
+    {
+        var acc = new ATVVFrameAccumulator();
+        acc.Synchronize(0, 0, 0, zeroSyncInterval: 16);
+        Assert.True(acc.TryConsumeSyncForNextFrame(out _, out _));
+        if (restart) acc.Reset();
+        acc.Append(new byte[bytes], 160, _ => { });
+
+        acc.Synchronize(0, 0, 16, zeroSyncInterval: 16);
+        if (bytes < 16 * 160)
+            Assert.False(acc.TryConsumeSyncForNextFrame(out _, out _));
+        Assert.True(acc.TryConsumeSyncForNextFrame(out _, out _));
+    }
+
+    [Fact]
+    public async Task G9N9N_PeriodicZeroSync_KeepsContinuousAdpcmState()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var manager = CreateG9N9NAudioManager();
+        var reference = new ImaAdpcmDecoder();
+        var samples = new short[320];
+        var frame = new byte[160];
+        frame[^1] = 0x77;
+
+        for (int i = 0; i <= 32; i++)
+        {
+            if (i % 16 == 0)
+                manager.HandleControlPacketForTest([0x0A, 0x02, 0, (byte)i, 0, 0, 0]);
+
+            reference.Decode(frame, samples);
+            Assert.True(manager.EnqueueAudioPacketForTest(frame, frameSize: 160));
+            if (i is 16 or 32)
+            {
+                await manager.FlushAudioPipelineForTestAsync(frameSize: 160);
+                Assert.Equal((reference.Predictor, reference.StepIndex), manager.DecoderStateForTest);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(0x02, 16, 0, 0, true)] // The marker itself follows a queue drop.
+    [InlineData(0x01, 16, 0, 0, false)]
+    [InlineData(0x02, 15, 0, 0, false)]
+    [InlineData(0x02, 32, 0, 0, false)] // Missing the previous marker.
+    [InlineData(0x02, 16, 42, 0, false)]
+    [InlineData(0x02, 16, 0, 25, false)]
+    public async Task G9N9N_SyncOutsideContinuousZeroSequence_AppliesState(
+        byte codec, byte frameNumber, byte predictor, byte stepIndex, bool dropped)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var manager = CreateG9N9NAudioManager();
+        manager.HandleControlPacketForTest([0x0A, 0x02, 0, 0, 0, 0, 0]);
+        var prefix = new byte[frameNumber * 160];
+        prefix[^1] = 0x77;
+        Assert.True(manager.EnqueueAudioPacketForTest(prefix, frameSize: 160));
+        if (dropped) manager.SimulateAudioQueueDropForTest();
+        manager.HandleControlPacketForTest([0x0A, codec, 0, frameNumber, 0, predictor, stepIndex]);
+
+        var frame = new byte[160];
+        frame[^1] = 0x17;
+        Assert.True(manager.EnqueueAudioPacketForTest(frame, frameSize: 160));
+        await manager.FlushAudioPipelineForTestAsync(frameSize: 160);
+
+        var reference = new ImaAdpcmDecoder();
+        reference.Synchronize(predictor, stepIndex);
+        reference.Decode(frame, new short[320]);
+        Assert.False(manager.IsAudioAwaitingResyncForTest);
+        Assert.Equal((reference.Predictor, reference.StepIndex), manager.DecoderStateForTest);
+    }
+
+    private static WinRtBluetoothManager CreateG9N9NAudioManager()
+    {
+        var manager = new WinRtBluetoothManager();
+        manager.SetConnectedDeviceInformationForTest(G9N9NA0);
+        manager.HandleControlPacketForTest([0x0B, 0x01, 0, 0x02, 0x03, 0, 160]);
+        return manager;
+    }
+
     [Fact]
     public async Task WinRtBluetoothManager_AudioQueueDrop_DropsMisalignedDataAndResyncsOnAudioSync()
     {

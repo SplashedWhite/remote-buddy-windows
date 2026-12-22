@@ -273,6 +273,7 @@ public sealed class ATVVFrameAccumulator
     private (short Predictor, byte StepIndex)? _pendingSync;
     private int _framesBeforeSync = 0;
     private ushort _decodedFrameIndex;
+    private ushort? _lastZeroSyncFrame;
     private bool _sawNonZeroSyncFrame;
     private bool _awaitingResync;
 
@@ -284,6 +285,7 @@ public sealed class ATVVFrameAccumulator
         _offset = 0;
         _count = 0;
         _pendingSync = null;
+        _lastZeroSyncFrame = null;
         _framesBeforeSync = 0;
         // In-band-header frames carry predictor/stepIndex in every frame and can
         // resume at the next complete frame without waiting for AudioSync (0x0A).
@@ -291,6 +293,12 @@ public sealed class ATVVFrameAccumulator
     }
 
     public void Synchronize(short predictor, byte stepIndex)
+    {
+        _lastZeroSyncFrame = null;
+        SynchronizeAtBoundary(predictor, stepIndex);
+    }
+
+    private void SynchronizeAtBoundary(short predictor, byte stepIndex)
     {
         if (_awaitingResync)
         {
@@ -307,7 +315,17 @@ public sealed class ATVVFrameAccumulator
     }
 
     public void Synchronize(short predictor, byte stepIndex, ushort frameNumber)
+        => Synchronize(predictor, stepIndex, frameNumber, zeroSyncInterval: 0);
+
+    internal void Synchronize(short predictor, byte stepIndex, ushort frameNumber, int zeroSyncInterval)
     {
+        // Only consecutive, aligned markers can describe an uninterrupted stream.
+        // The first marker (including after loss) must still establish decoder state.
+        bool zeroMarker = zeroSyncInterval > 0 && predictor == 0 && stepIndex == 0 && frameNumber % zeroSyncInterval == 0;
+        bool aligned = _decodedFrameIndex == frameNumber && _count == 0 && !_pendingSync.HasValue;
+        ushort? previousMarker = _lastZeroSyncFrame;
+        _lastZeroSyncFrame = zeroMarker && (aligned || _awaitingResync) ? frameNumber : null;
+
         if (_awaitingResync)
         {
             _offset = 0;
@@ -326,6 +344,9 @@ public sealed class ATVVFrameAccumulator
         if (frameNumber != 0 || _sawNonZeroSyncFrame)
         {
             _sawNonZeroSyncFrame = true;
+            if (zeroMarker && aligned && previousMarker + zeroSyncInterval == frameNumber)
+                return;
+
             short delta = unchecked((short)(frameNumber - _decodedFrameIndex));
             if (delta is < 0 and >= -16)
             {
@@ -341,7 +362,7 @@ public sealed class ATVVFrameAccumulator
         }
 
         // Remotes that send constant 0 or non-resetting/packet-based frame counters fall back to boundary heuristic
-        Synchronize(predictor, stepIndex);
+        SynchronizeAtBoundary(predictor, stepIndex);
     }
 
     public void Reset()
@@ -351,6 +372,7 @@ public sealed class ATVVFrameAccumulator
         _pendingSync = null;
         _framesBeforeSync = 0;
         _decodedFrameIndex = 0;
+        _lastZeroSyncFrame = null;
         _sawNonZeroSyncFrame = false;
         _awaitingResync = false;
     }

@@ -11,6 +11,16 @@ public static class G9N9NProtocol
     public const ushort ProductId = 0x9450;
     public const ushort GoogleStreamerProductId = 0x9451;
 
+    // A0 / 26.2 sends a frame counter with zero ADPCM state every 320 ms
+    // even during a steady tone. Other revisions may report real resets.
+    internal const int ZeroSyncIntervalFrames = 16;
+
+    internal static bool UsesPeriodicZeroSync(
+        RemoteDeviceInformation? device, ATVVCapabilities? caps, ReadOnlySpan<byte> sync) =>
+        device is { PnpId: (VendorId, ProductId), ProductVersion: 0x0110, ModelNumber: "A0", FirmwareRevision: "26.2" } &&
+        caps is { Version: 0x0100, SelectedCodec: 0x02, SampleRate: 16000, FrameSize: 160 } &&
+        sync is [ATVVProtocol.OpcodeAudioSync, 0x02, _, _, 0, 0, 0];
+
     /// <summary>
     /// Google vendor GATT service used by G9N9N remotes configured for TV CEC/IR control
     /// to report TV-control buttons (Power, VolumeUp, VolumeDown, Mute, Input) outside HID (0x1812).
